@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "danqing"
 version = "0.1.0"
-source = "git+https://github.com/14uncle/danqing#7813d1d3df2806f63b3151a53d620b1b86d7142a"
+source = "git+https://github.com/14uncle/danqing#e96d9f7cfb29de6161340bdb414e90aac6fb00a9"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -960,6 +960,8 @@ dependencies = [
  "tray-icon",
  "ureq",
  "wgpu",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.59.0",
  "winit",
  "winreg",
