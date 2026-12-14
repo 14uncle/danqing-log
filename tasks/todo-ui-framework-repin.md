@@ -34,7 +34,7 @@
 
 ## 待裁 / 后续
 
-- **encoding 落后 2 笔待裁**：`dcc58cb` UTF-16 NUL 启发修复（零星 NUL 短文件误判转码吞行——真实缺陷修复，对 LogLens 有益）+ `573ad91` 新增 `decode_bytes`。本次按零回归原则不夹带；是否单独复钉请用户裁。
+- ✅ **encoding 已复钉（2026-12-14 用户裁）**：`d86741ca` → `573ad918`（含 `dcc58cb` UTF-16 NUL 启发修复——零星 NUL 短文件误判转码吞行；+ `573ad91` 新增 `decode_bytes`）。隔离 worktree（`b1c192c` + 复钉 lock）`--locked` 全量 **548 绿零失败**，与复钉前计数完全一致；提交待点头。
 - 并行会话（live-tail-follow）正在共写 `src/`：提交只按路径提本模块 5 件，**src 七文件与 11-17 两文档不混入**。
 
 ## 人工验收（2026-12-14 用户实机全过）
@@ -48,7 +48,7 @@
 ## 阶段记账
 
 - 实测测试数：**548 绿**（`d19372e` + 外科 lock 隔离树；`c121763` 时 521 与记档基线精确一致；主树合树 533 已归因）
-- 复钉 sha：danqing `e96d9f7c`（远端 dev HEAD）；encoding 保持 `d86741ca`
+- 复钉 sha：danqing `e96d9f7c`（远端 dev HEAD）；encoding **2026-12-14 复钉** `573ad918`（原 `d86741ca`）
 - lock diff：**3+/1−** 外科最小形（1 sha + 2 新边）
 - review 阶段：**已收口（2026-12-14，五轴）——APPROVE，零 Critical / 零 Required**。对象 = 本模块 5 件（Cargo.lock 3+/1− + 地图 + spec + plan + todo）。
   - FYI①「lock 手编辑」：与 skill 通例「never hand-edit」相反，但这是本仓成稿疗法（2026-09-28 记档事故同型）；且以隔离 worktree `--locked` 构建通过为证——cargo 接受该 lock 且不会再改写，可复现性成立。cargo 原生路径（全量 update / `--precise`）两次实证不可用（MSRV 拨边事故）。
@@ -56,4 +56,4 @@
   - 正确性补充：供应链面无新增——两条 windows 边的包条目（0.61.3 / 0.61.2）在旧 lock 中**已存在**（商店 COM 栈所用），本次仅加边；danqing sha = 远端 dev HEAD（`ls-remote` 互证）。
   - 遗留待办（非 review 缺陷）：spec 判据 #4 人工冒烟四区待用户实机；提交待用户点头。
 - code-simplify：**判不适用**（零代码改动，无可简化面）
-- 提交：**待用户点头**；单笔按路径 `git add Cargo.lock docs/specs/capability-map.md docs/specs/SPEC-ui-framework-repin.md tasks/plan-ui-framework-repin.md tasks/todo-ui-framework-repin.md tasks/acceptance-pending.md`
+- 提交：✅ **`b1c192c`**（2026-12-14，单笔 6 件按路径）；push 待用户指示。

@@ -971,7 +971,7 @@ dependencies = [
 [[package]]
 name = "danqing-encoding"
 version = "0.1.0"
-source = "git+https://github.com/14uncle/danqing-encoding#d86741caee0ab102cb8d6dd6584aa35805c7f7d0"
+source = "git+https://github.com/14uncle/danqing-encoding#573ad918d5f9708d34cab29dbb03fd60c750faaf"
 
 [[package]]
 name = "danqing-log"
