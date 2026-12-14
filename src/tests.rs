@@ -5497,3 +5497,271 @@ fn merge_large_growth_routes_to_rebuild_not_incremental() {
     std::fs::remove_file(&a).ok();
     std::fs::remove_file(&b).ok();
 }
+
+// ─── SPEC-live-tail-liveness T1: 心跳秒表 ───
+
+/// 秒表格式: 累计运行时长 → HH:MM:SS; 超 24h 小时位继续涨 (不换日)。
+#[test]
+fn heartbeat_clock_formats_running_time() {
+    use crate::app_status::heartbeat_text;
+    assert_eq!(heartbeat_text(0), "00:00:00");
+    assert_eq!(heartbeat_text(59), "00:00:59");
+    assert_eq!(heartbeat_text(3661), "01:01:01");
+    assert_eq!(heartbeat_text(86_399), "23:59:59");
+    assert_eq!(
+        heartbeat_text(90_061),
+        "25:01:01",
+        "超 24h 不换日 —— 它度量进程活了多久, 不是日期"
+    );
+}
+
+/// D2 核心锁: 秒表只在跟随态出现, 且**秒变才刷**。
+///
+/// A/B (build 轮实测): 摘掉 `heartbeat_tick` 里的 `refresh_status` 调用,
+/// 第二段的「秒表前进」断言精确红 —— 底栏停在旧秒。
+///
+/// **节流用哨兵串锁** (review 并账): 「同秒串内容不变」是弱断言 —— 每帧重建
+/// 产出的串本来也长一样, 摘掉早退照样绿。先写入哨兵再同秒 tick, 断言哨兵还在,
+/// 才是真锁: 摘掉 `sec == heartbeat_sec` 早退 → 哨兵被整串重建覆盖 → 红。
+#[test]
+fn heartbeat_ticks_forward_only_while_following() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-core")));
+    let t0 = std::time::Instant::now();
+    // 非跟随: 秒表值照常推进, 但底栏不出现
+    app.heartbeat_tick(t0, Duration::from_secs(12));
+    assert!(
+        !app.status.contains("FOLLOW") && !app.status.contains("00:00:12"),
+        "非跟随不给心跳: {}",
+        app.status
+    );
+    // 跟随: 下一次秒变即挂上
+    app.follow = true;
+    app.heartbeat_tick(t0, Duration::from_secs(13));
+    assert!(
+        app.status.contains("FOLLOW 00:00:13"),
+        "跟随态挂心跳: {}",
+        app.status
+    );
+    // 同秒早退: 哨兵串必须原样保留 (摘早退 → refresh_status 覆盖哨兵 → 红)
+    app.status = "SENTINEL-SAME-SEC".into();
+    app.heartbeat_tick(t0 + Duration::from_millis(400), Duration::from_secs(13));
+    assert_eq!(app.status, "SENTINEL-SAME-SEC", "同秒不得重建底栏串");
+    // 秒变 → 重建, 哨兵被正常串替换且秒表前进
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(14));
+    assert!(app.status.contains("00:00:14"), "秒表前进: {}", app.status);
+    // 非跟随门禁: 换秒也不刷 (摘门禁 → 哨兵被覆盖 → 红)
+    app.follow = false;
+    app.status = "SENTINEL-UNFOLLOW".into();
+    app.heartbeat_tick(t0 + Duration::from_secs(2), Duration::from_secs(15));
+    assert_eq!(app.status, "SENTINEL-UNFOLLOW", "非跟随不得重建底栏串");
+    // 正常刷新下心跳段随 FOLLOW 一起消失
+    app.refresh_status();
+    assert!(
+        !app.status.contains("00:00:15"),
+        "非跟随不留心跳: {}",
+        app.status
+    );
+}
+
+/// D2 闸 (review 并账): 常驻错误态期间心跳**不得**刷底栏。
+///
+/// P27 用户裁定「错误常驻红, 不自己消失」—— 本批给 tick 装上每秒一次的
+/// `refresh_status` 后，若不设闸, 「正则无效」在默认跟随态下 1 秒内自己变回
+/// 常态串。A/B: 摘 `heartbeat_may_refresh` 闸 → 本测试红 (错误串被覆盖)。
+#[test]
+fn heartbeat_does_not_erase_persistent_error_status() {
+    let p = temp_log(b"alpha\nbeta\n");
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-err")));
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.path = p.clone();
+    app.follow = true;
+    // 真路径: 搜索栏输非法正则 → set_status_error
+    app.apply_search("(".into());
+    assert!(app.status_error, "前置: 无效正则进常驻错误态");
+    assert!(app.status.contains("正则无效"), "前置: {}", app.status);
+    let t0 = std::time::Instant::now();
+    app.heartbeat_tick(t0, Duration::from_secs(40));
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(41));
+    assert!(
+        app.status.contains("正则无效"),
+        "心跳不得抹掉常驻错误: {}",
+        app.status
+    );
+    assert!(app.status_error, "错误态标志仍在");
+    // 反证: 用户下一个动作重建底栏后, 心跳照常
+    app.clear_search();
+    app.heartbeat_tick(t0 + Duration::from_secs(2), Duration::from_secs(42));
+    assert!(
+        app.status.contains("00:00:42"),
+        "错误清掉后心跳恢复: {}",
+        app.status
+    );
+    std::fs::remove_file(&p).ok();
+}
+
+/// SC2 (原措辞与实现冲突, review 并账修正): 加载分支 (追平/重建在途)
+/// **跟随态挂心跳、非跟随不挂**。
+#[test]
+fn heartbeat_shows_in_loading_branch_only_while_following() {
+    let p = temp_log(b"a\nb\n");
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-load")));
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.path = p.clone();
+    // 在途 job 未 pickup 前恒在 (loading_parts 的判据), 与 worker 快慢无关
+    app.open_job = Some(OpenJob::launch(OpenKind::Rebuild, &p));
+    app.heartbeat_sec = 7;
+    app.follow = true;
+    app.refresh_status();
+    assert!(
+        app.status.contains("00:00:07"),
+        "追平/重建期跟随也挂心跳: {}",
+        app.status
+    );
+    app.follow = false;
+    app.refresh_status();
+    assert!(
+        !app.status.contains("00:00:07"),
+        "非跟随的加载分支不给心跳: {}",
+        app.status
+    );
+    std::fs::remove_file(&p).ok();
+}
+
+/// 合并工作区的跟随态 (m.follow) 同语义挂心跳 —— 单文件标签 `FOLLOW`
+/// 与合并标签「跟随」各自保留, 只追加同一段秒表。
+#[test]
+fn heartbeat_follows_merge_workspace_follow_flag() {
+    let (mut app, cur, a, b) = merge_fixture("hb-mrg");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert_eq!(app.workspace, Workspace::Merge);
+    app.merge.as_mut().unwrap().follow = false;
+    app.heartbeat_sec = 0;
+    let t0 = std::time::Instant::now();
+    app.heartbeat_tick(t0, Duration::from_secs(30));
+    assert!(
+        !app.status.contains("00:00:30"),
+        "合并未跟随不给心跳: {}",
+        app.status
+    );
+    app.merge.as_mut().unwrap().follow = true;
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(31));
+    assert!(
+        app.status.contains("跟随 00:00:31"),
+        "合并跟随挂心跳: {}",
+        app.status
+    );
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+// ─── SPEC-live-tail-liveness T2: 追新受阻 ───
+
+/// D3 核心锁: 连续失败 7 轮不报、第 8 轮明示, 文件恢复一轮即清。
+///
+/// 静默路径 (stat 失败) 与「没输出」在界面上同形, 本锁把它拆开。
+/// A/B (build 轮实测): 摘 `clear_tail_failures` 的成功清零, 末段断言精确红
+/// (` · 追新受阻` 赖在底栏不走)。
+#[test]
+fn tail_failures_surface_only_after_threshold_and_clear_on_success() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("tail-fail")));
+    let p = std::env::temp_dir().join(format!("danqing-tail-gone-{}.log", std::process::id()));
+    std::fs::remove_file(&p).ok(); // 不存在的路径 = stat 每轮都失败
+    app.has_file = true;
+    app.path = p.clone();
+    for i in 1..TAIL_FAIL_ALERT {
+        app.poll_growth();
+        assert!(
+            !app.status.contains("追新受阻"),
+            "第 {i} 轮不该报 (未达阈值): {}",
+            app.status
+        );
+    }
+    app.poll_growth();
+    assert!(
+        app.status.contains("追新受阻"),
+        "第 {TAIL_FAIL_ALERT} 轮须明示: {}",
+        app.status
+    );
+    // 文件回来 (内容与空快照不同也无妨 —— 成功一轮就够)
+    std::fs::write(&p, b"hello\n").unwrap();
+    open_single(&mut app, &p);
+    app.poll_growth(); // 可读且未变化 ⇒ 成功一轮
+    assert!(
+        !app.status.contains("追新受阻"),
+        "成功一轮即清: {}",
+        app.status
+    );
+    assert_eq!(app.tail_fail_streak, 0, "计数归零");
+    std::fs::remove_file(&p).ok();
+}
+
+// ─── SPEC-live-tail-liveness T3: 诊断打点 ───
+
+/// D4 断档纯函数: 首帧无参照不报; 常规帧不报; 1s 下界内不报;
+/// 超下界且不超 30s 上界才报; **上界之外不报** (睡眠/模态循环, review 并账)。
+#[test]
+fn stall_gap_only_flags_gaps_within_the_log_window() {
+    let t = Instant::now();
+    assert_eq!(stall_gap(None, t), None, "首帧无参照");
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(16)),
+        None,
+        "常规帧不报"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(999)),
+        None,
+        "阈值边界 (等于 1s 内) 不报"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(1001)),
+        Some(Duration::from_millis(1001)),
+        "超阈值如实报出 gap"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_secs(30)),
+        Some(Duration::from_secs(30)),
+        "上界本身仍在窗口内"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_secs(31)),
+        None,
+        "超 30s 不记 (睡眠/休眠/OS 模态循环, 与可恢复卡顿不同源)"
+    );
+}
+
+/// D4 帧内归因: 超阈值的 tick 本体必须按**当时**阶段名记 —— 这正是原实现
+/// 「恒报 post_tick 指错层」(两路 review 同判) 的回归锚。
+#[test]
+fn slow_tick_is_attributed_to_the_phase_it_was_in() {
+    let d = Duration::from_millis(999);
+    assert_eq!(slow_tick_phase(d, phase::TAIL_APPEND), None, "阈值内不记");
+    assert_eq!(
+        slow_tick_phase(Duration::from_millis(1001), phase::TAIL_APPEND),
+        Some(phase::TAIL_APPEND),
+        "记的是当时的阶段 (tail_append), 不是收尾后的 post_tick"
+    );
+}
+
+/// D4 阶段标记 + OQ4 验收闸的测试惰性:
+/// - 轮询进入 stat 阶段即留痕 (帧内归属日志靠它指认);
+/// - `LOGLENS_DEBUG_STALL_MS` 在**测试构建**里恒不生效 —— 否则一旦环境里
+///   开着该变量, 所有 tick 测试会真睡几秒 (hermetic, 与 initial_entitlement 同理);
+/// - 强制卡顿定帧触发 (第 5 帧, 预热期之后), 走通用断档检测器同一条通道。
+#[test]
+fn tail_poll_marks_phase_and_debug_stall_is_inert_in_tests() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("phase")));
+    assert_eq!(app.last_phase, phase::IDLE, "初值");
+    assert!(app.debug_stall_ms.is_none(), "测试构建不读强制卡顿开关");
+    // 不存在的路径: stat 阶段失败 —— 阶段标记已在进入时写下。
+    // 注: 这里验的是**标记写入**; 生产可观测性走 tick 帧内归属日志 (本函数不走
+    // tick), 二者的分工见 `heartbeat_tick` / `tick` 收尾处注释。
+    app.has_file = true;
+    app.path = std::env::temp_dir().join("danqing-phase-missing.log");
+    app.poll_growth();
+    assert_eq!(app.last_phase, phase::TAIL_STAT, "失败也留痕, 指向真阶段");
+}

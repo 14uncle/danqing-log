@@ -72,6 +72,78 @@ const SEARCH_HIT_CAP: usize = 1_000_000;
 /// 串行增量索引 ~2.4GB/s → 32MB ≈ 13ms ≤ 16ms 帧预算 (async-open plan D3)。
 const APPEND_SYNC_MAX_BYTES: u64 = 32 << 20;
 
+/// 追新受阻报警阈值 (SPEC-live-tail-liveness D3): 连续 N 轮 stat / 追加失败
+/// 才在底栏明示。250ms × 8 ≈ 2 秒 —— 轮转间隙、写入方短暂独占是常态,
+/// 瞬断不该报警; 2 秒后仍失败才值得用户看。
+const TAIL_FAIL_ALERT: u32 = 8;
+
+/// 帧间隔断档阈值 (SPEC-live-tail-liveness D4): 相邻两次 tick 间隔超 1 秒
+/// 视为 UI 主线程卡顿。常规帧 ~16ms、轮询节流 250ms, 都远在阈值下。
+const STALL_WARN_GAP: Duration = Duration::from_millis(1000);
+
+/// 断档日志**上界** (D4, review 并账): 超过 30 秒的 gap 不记 —— 那是
+/// 系统睡眠 / 休眠恢复 / OS 模态循环 (拖窗、边缘缩放、原生文件对话框、
+/// 托盘菜单) 这类**正常**阻塞, 与本批要抓的「可恢复卡顿」不同源。
+/// 代价诚实记: 真卡 30 秒以上的事件会漏记 (低于上界才会被记)。
+const STALL_LOG_MAX: Duration = Duration::from_secs(30);
+
+/// 预热帧数 (D4, review 并账): 前两帧不判断档 —— 首帧含 GPU 管线冷启动,
+/// 是启动成本不是卡顿 (框架自己就为它单独打「预渲染首帧耗时」)。
+const STALL_WARMUP_FRAMES: u32 = 2;
+
+/// `LOGLENS_DEBUG_STALL_MS` 的触发帧 (验收闸): 定在第 5 帧 —— 预热期之后,
+/// 这样通用断档检测器**真的会**抓到这条强制卡顿并落「卡顿 Xs (阶段: ...)」,
+/// 验收演示的是生产同一条通道, 而不是一条专供的假日志。
+const DEBUG_STALL_AT_FRAME: u32 = 5;
+
+/// 单轮 tail 轮询的慢阈值 (D4): 有动作且总耗时超此值才打 `perf tail_poll`。
+/// 50ms 已远超一帧预算 (16ms), 低于它的轮询进日志只会成噪音。
+const SLOW_TAIL_MS: u128 = 50;
+
+/// `perf tail_poll` 的最小间隔 (D4, review 并账): 持续慢轮询 4 次/秒自身会刷爆
+/// 日志 —— 每秒至多一条, 压测时的形态变化仍然看得见。
+const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// tick 阶段名 (D4 卡顿日志指认用), **单点定义** —— 裸字符串拼错不会编译失败,
+/// 也没有测试守着; 收成常量后 typo 是编译错误。
+pub(crate) mod phase {
+    /// 无重活 (初值)。
+    pub const IDLE: &str = "idle";
+    /// 增长检测的 stat 轮询。
+    pub const TAIL_STAT: &str = "tail_stat";
+    /// 同步增量追加 (`append_from`)。
+    pub const TAIL_APPEND: &str = "tail_append";
+    /// 增量过滤命中并入。
+    pub const TAIL_FILTER: &str = "tail_filter";
+    /// 级别计数增量更新。
+    pub const TAIL_LEVELS: &str = "tail_levels";
+    /// 追加落地的收尾 (钉底 + 底栏)。
+    pub const TAIL_LAND: &str = "tail_land";
+    /// 轮转/截断/巨量追平的异步重建发起。
+    pub const REBUILD: &str = "rebuild";
+    /// 验收闸强制卡顿 (LOGLENS_DEBUG_STALL_MS)。
+    pub const DEBUG_STALL: &str = "debug_stall";
+    /// tick 正常收尾 —— 之后再卡属框架渲染/等待面。
+    pub const POST_TICK: &str = "post_tick";
+}
+
+/// 帧间隔断档纯函数 (D4): 只在 `STALL_WARN_GAP < gap ≤ STALL_LOG_MAX` 时返回
+/// —— 下界滤掉常规帧, 上界滤掉睡眠/模态循环这类正常长阻塞 (见两常量注释)。
+///
+/// 抽成纯函数是为了**可测** —— 注入两个 `Instant` 造任意 gap, 不靠 sleep。
+fn stall_gap(prev: Option<Instant>, now: Instant) -> Option<Duration> {
+    let gap = now.saturating_duration_since(prev?);
+    (gap > STALL_WARN_GAP && gap <= STALL_LOG_MAX).then_some(gap)
+}
+
+/// 帧内归因判定 (D4): tick 本体耗时超阈值 ⇒ 该用**当时**的阶段名落日志。
+///
+/// 日志行本身不可断言, 但「该不该记 / 记哪个阶段」可以 —— 抽成纯函数后,
+/// 「卡在 tail_append 却报 post_tick」这种指错层的退化会被锁抓住。
+fn slow_tick_phase(body: Duration, phase: &'static str) -> Option<&'static str> {
+    (body > STALL_WARN_GAP).then_some(phase)
+}
+
 /// **合并态**增量合流的同步闸 (T9 实测定，比字节闸更紧): 单文件侧的 32 MiB
 /// 口径只按**文件行索引**的成本定 («2.4GB/s»), 不含合并侧的增量合流 —— 而
 /// 后者的代价 ∝ 批行数 + 回找深度 (索引 ×16B 的内存位移)。合并态超此批行数
@@ -296,6 +368,33 @@ pub(crate) struct LogApp {
     viewport: Arc<AtomicU32>,
     /// 上次 stat 轮询时刻 (250ms 节流)。
     last_stat_poll: Instant,
+    /// 心跳秒表当前值 (秒, 累计运行时长)。跟随态底栏 `· FOLLOW 00:12:34`
+    /// 读它 (SPEC-live-tail-liveness D2) —— 秒表在走 = UI 活着; 行数不动
+    /// = 真没输出; 秒表停 = UI 线程冻住。**每帧由 [`Self::heartbeat_tick`]
+    /// 推进, 秒变且跟随态才重建底栏串** (禁止每帧刷)。
+    heartbeat_sec: u64,
+    /// 追新受阻连续失败轮数 (SPEC-live-tail-liveness D3, 单文件口径)。
+    /// 达 [`TAIL_FAIL_ALERT`] 才底栏明示「追新受阻」; 任一轮成功清零。
+    /// **合并路不走它** —— 那里的「断流 N 源」是既有立即标记语义, 本批零改动。
+    tail_fail_streak: u32,
+    /// 上一帧 tick **收尾**时刻 (D4 断档检测的参照; `None` = 首帧)。
+    ///
+    /// 参照点放在收尾而非开头: tick 本体的耗时由帧内日志单独归因
+    /// (`tick 本体耗时`), 跨帧 gap 就只剩「渲染 + 等待」这一个面的时间 ——
+    /// 两者分开才说得清卡在哪一层 (review 并账: 原实现把两个面混在一个数里,
+    /// 且阶段名恒被 `post_tick` 覆盖)。
+    last_tick: Option<Instant>,
+    /// 已跑的 tick 帧数 (D4 预热闸用; 单调递增)。
+    tick_count: u32,
+    /// 上次打 `perf tail_poll` 的时刻 (节流用; `None` = 尚未打过)。
+    slow_poll_log_at: Option<Instant>,
+    /// 最近进入的工作阶段名 (D4 卡顿日志指认用): `idle` 初值 / `tail_stat` /
+    /// `tail_append` / `tail_filter` / `tail_levels` / `tail_land` / `rebuild` /
+    /// `debug_stall` / `post_tick` (tick 正常收尾, 之后再卡就是框架/渲染面)。
+    last_phase: &'static str,
+    /// 验收用强制卡顿 (OQ4, `LOGLENS_DEBUG_STALL_MS` 毫秒): 一次性生效,
+    /// **测试构建恒 None** (见 [`Self::initial_debug_stall`]), 生产未设时零分支。
+    debug_stall_ms: Option<u64>,
     /// 底栏提示 (截断/轮转等一次性事件)。
     ///
     /// **改它一律走 [`Self::set_notice`]**, 不直接赋值 —— 直接赋值会漏掉消退期限，
@@ -667,6 +766,13 @@ impl LogApp {
             follow: false,
             viewport: Arc::new(AtomicU32::new(1)),
             last_stat_poll: Instant::now(),
+            heartbeat_sec: 0,
+            tail_fail_streak: 0,
+            last_tick: None,
+            tick_count: 0,
+            slow_poll_log_at: None,
+            last_phase: phase::IDLE,
+            debug_stall_ms: Self::initial_debug_stall(),
             notice: None,
             notice_until: None,
             maximized: false,
@@ -726,6 +832,27 @@ impl LogApp {
         match cfg_path {
             Some(_) => Entitlement::Free,
             None => license::load(),
+        }
+    }
+
+    /// 验收用强制卡顿开关 (OQ4, `LOGLENS_DEBUG_STALL_MS` 毫秒)。
+    ///
+    /// **只在 debug 构建生效** (review 并账): 它是给验收演示用的自冻开关,
+    /// release 版没有任何理由保留 —— 环境里残留该变量会让每次启动真冻一下。
+    /// **测试构建恒 None** —— 否则开着该环境变量跑一次 `cargo test`,
+    /// 所有 tick 相关测试真的会睡几秒 (与 `initial_entitlement` 的 hermetic
+    /// 理由同源)。未设 / 非法值 / 0 一律 None ⇒ 零分支。
+    fn initial_debug_stall() -> Option<u64> {
+        #[cfg(all(not(test), debug_assertions))]
+        {
+            std::env::var("LOGLENS_DEBUG_STALL_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+        }
+        #[cfg(any(test, not(debug_assertions)))]
+        {
+            None
         }
     }
 
@@ -1868,7 +1995,9 @@ impl App for LogApp {
     }
 
     /// 心跳拾取异步作业结果 (OnDemand 可见态 ~60fps tick, 完成至显示 ≤16ms)。
-    fn tick(&mut self, _ctx: &AnimationCtx) {
+    fn tick(&mut self, ctx: &AnimationCtx) {
+        // SPEC-live-tail-liveness D2: 心跳秒表先行 (秒变才刷底栏, 廉价)。
+        self.heartbeat_tick(ctx.now, ctx.elapsed);
         // SPEC-bottom-clamp D2 (review 红队#1 修): 跟随 = 「看尾部」 ⇒ 每帧把
         // top 钉回视觉底, **涨缩都自愈** —— 缩窗使 max_top 变大时不重钉会把最新
         // 行滚出视口, 静态文件永不恢复 (只钳扩窗方向是单向的)。非跟随只收敛
@@ -1933,6 +2062,26 @@ impl App for LogApp {
                 self.refresh_status(); // loading 进度文本随 poll 前进
             }
             self.poll_growth();
+        }
+        // D4 帧内归因 (review 并账): tick 本体耗时用**当时**的阶段名落日志 ——
+        // 跨帧 gap 只能看到「上一帧收尾到今天开头」, 看不到 tick 内部; 早先版本
+        // 把两者混在跨帧 gap 里, 而 tick 收尾无条件回写 `post_tick`, 于是
+        // tail_* 六个标记在日志里永不出现、嫌疑恒被指到渲染面 (指错层)。
+        let body = ctx.now.elapsed();
+        if let Some(phase) = slow_tick_phase(body, self.last_phase) {
+            log::warn!("UI tick 本体耗时 {body:?} (阶段: {phase})");
+        }
+        // 参照点后移到收尾: 下一帧 gap 只覆盖「渲染 + 等待」面。
+        self.last_tick = Some(Instant::now());
+        self.last_phase = phase::POST_TICK;
+        // OQ4 验收闸: 定帧触发一次性强制卡顿 —— 预热期之后, 走的是通用断档
+        // 检测器同一条通道 (下一帧 gap 抓它并落 `debug_stall`), 测试构建恒 None。
+        if self.tick_count == DEBUG_STALL_AT_FRAME {
+            if let Some(ms) = self.debug_stall_ms.take() {
+                self.last_phase = phase::DEBUG_STALL;
+                log::warn!("调试强制卡顿 {ms}ms (LOGLENS_DEBUG_STALL_MS)");
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
     }
 
@@ -2008,8 +2157,9 @@ fn run(path: Option<&Path>) -> Result<()> {
         // (app 在上一行已从配置读出主题，只是当时没人问它)。
         clear_color: window_clear_color(app.theme),
         logo_name: "log".into(),
-        maximized: true, // 日志查看器主战场是全屏阅读：初始最大化
-        hotkeys: vec![], // 显式置空：不继承番茄钟默认热键 (danqing WindowConfig 注释)
+        maximized: true,   // 日志查看器主战场是全屏阅读：初始最大化
+        hotkeys: vec![],   // 显式置空：不继承番茄钟默认热键 (danqing WindowConfig 注释)
+        edge_resize: true, // SPEC-window-resize D5: 无边框窗口边缘拖拽 (本批唯一显式开的产品)
         ..Default::default()
     };
     run_app(config, &mut app).context("事件循环异常退出")

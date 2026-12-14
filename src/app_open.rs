@@ -18,16 +18,23 @@ impl LogApp {
         if self.open_job.is_some() {
             return; // 打开/重建/追平在途: 不叠加 tail 动作 (async-open plan D3)
         }
+        // D4 阶段标记: 卡顿若停在这里, 恢复后的日志直接指认 tail_stat
+        self.last_phase = phase::TAIL_STAT;
         let Ok(cur) = FileStat::of(&self.path) else {
-            return; // 文件暂不可读 (轮转间隙), 下轮再试
+            // 文件暂不可读 (轮转间隙 / 被移走): 旧行为是静默等下一轮 —— 用户侧
+            // 与「没输出」全同形。连续失败达阈值即明示 (SPEC-live-tail-liveness D3)。
+            self.note_tail_failure();
+            return;
         };
         let known = self.file.stat_snapshot();
         if cur == known {
-            return; // 未变化
+            // 文件可读且没变化 = 追新没受阻, 只是没有输出 —— 成功一轮即清零
+            self.clear_tail_failures();
+            return;
         }
         if cur.head != known.head {
             // 首块变 = 轮转/覆写 (内容换了), 即便新文件更大也全量重建
-            self.rebuild_file();
+            self.rebuild_tail();
         } else if cur.len > known.len {
             let delta = cur.len - known.len;
             if delta >= APPEND_SYNC_MAX_BYTES {
@@ -35,6 +42,11 @@ impl LogApp {
                 // 旧快照保持可见可滚 + 底栏「追平中」; 在途期间本函数被门禁 (D3)。
                 // 过滤激活时子句随行 (review R2): 增量过滤随 worker 下沉，
                 // 落点只合并不扫描 —— 否则 GB 级追平的过滤成本回到 UI 线程。
+                // 巨量追平也是**成功的轮询** (stat 成功才走到这里) —— 失败计数清零
+                // (review 并账 O: 原实现漏了这一支, 一次正常追平不清零会让后续
+                // 报警比「连续 8 轮」提前到达)。
+                self.clear_tail_failures();
+                self.last_phase = phase::REBUILD;
                 let old = Arc::clone(&self.file);
                 let filter = if !self.filter_applied.is_empty() && self.filtered.is_some() {
                     Some((self.parse_filter(&self.filter_applied), old.line_count()))
@@ -52,13 +64,67 @@ impl LogApp {
                 return;
             }
             // 同文件常态增长：同步增量追加 (新字节在页缓存，毫秒级)
+            self.last_phase = phase::TAIL_APPEND;
+            let old_rows = self.file.line_count();
+            let t_append = Instant::now();
             match LogFile::append_from(&self.file, &self.path) {
-                Ok(new) => self.apply_appended(new, None),
-                Err(e) => log::warn!("tail 追加失败：{e:#}"),
+                Ok(new) => {
+                    let append_ms = t_append.elapsed().as_millis();
+                    let new_rows = new.line_count().saturating_sub(old_rows);
+                    let t_land = Instant::now();
+                    // 失败计数在 apply_appended 里随「成功落地」一起清零 (review 并账:
+                    // 原先在此处先清会拿旧 self.file 多重建一次底栏串)
+                    self.apply_appended(new, None);
+                    let land_ms = t_land.elapsed().as_millis();
+                    // D4 慢轮询留证: 有动作且超一帧预算才打 (无动作/快轮询零噪音);
+                    // 持续慢轮询每秒至多一条, 压测时不刷爆日志。
+                    if append_ms + land_ms > SLOW_TAIL_MS {
+                        let due = self
+                            .slow_poll_log_at
+                            .is_none_or(|t| t.elapsed() >= SLOW_LOG_INTERVAL);
+                        if due {
+                            self.slow_poll_log_at = Some(Instant::now());
+                            log::info!(
+                                "perf tail_poll: append={append_ms}ms land={land_ms}ms rows+={new_rows}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("tail 追加失败：{e:#}");
+                    self.note_tail_failure();
+                }
             }
         } else {
             // 同文件缩容 (截断): 全量重建
-            self.rebuild_file();
+            self.rebuild_tail();
+        }
+    }
+
+    /// 尾部语境作废 + 全量重建 (轮转/截断共用): 两处的「清失败计数 + 阶段标记
+    /// + 发起重建」三步必须同形 —— 抄两份就会漂 (本仓家族病史)。
+    fn rebuild_tail(&mut self) {
+        self.clear_tail_failures();
+        self.last_phase = phase::REBUILD;
+        self.rebuild_file();
+    }
+
+    /// 追新失败一轮 (SPEC-live-tail-liveness D3): 计数跨过阈值的那一轮才刷底栏
+    /// —— 逐轮刷是纯开销。受阻是**常驻状态**, 不进 notice (那是 4 秒消退的
+    /// 一次性提示通道)。
+    fn note_tail_failure(&mut self) {
+        self.tail_fail_streak = self.tail_fail_streak.saturating_add(1);
+        if self.tail_fail_streak == TAIL_FAIL_ALERT {
+            self.refresh_status();
+        }
+    }
+
+    /// 任一轮成功 (含「文件可读且未变化」) 清零 (D3): 追新没受阻, 真的只是没输出。
+    /// 只在确实有计数时刷底栏 (常态零成本)。
+    fn clear_tail_failures(&mut self) {
+        if self.tail_fail_streak > 0 {
+            self.tail_fail_streak = 0;
+            self.refresh_status();
         }
     }
 
@@ -190,6 +256,8 @@ impl LogApp {
     /// (原 rebuild_file 重置链; base_status 换新打开统计 —— 同步时代留旧串，
     /// 轮转后底栏数字失真，异步化顺带修正)。
     pub(crate) fn apply_rebuild(&mut self, path: &Path, out: OpenOutcome) {
+        // 重建成功 = 追新没受阻 (计数随新快照一起归零; 不刷底栏 —— 函数尾会刷)
+        self.tail_fail_streak = 0;
         // review C1: 旧内容上的在途 filter/search 结果不得贴到新内容
         self.filter_job.invalidate();
         self.search_job.invalidate();
@@ -263,6 +331,9 @@ impl LogApp {
 
     /// Fresh 换入 (worker 交卷): 全部状态重建，窗口不重建 (原 reload_file 重置链)。
     pub(crate) fn apply_fresh(&mut self, new_path: PathBuf, out: OpenOutcome) {
+        // 换文件 = 旧路径的追新观测作废 (review 并账: 不归零的话, 旧文件连失败
+        // 后打开新健康文件, 新文件底栏会先闪一下「追新受阻」直到下一轮轮询)
+        self.tail_fail_streak = 0;
         // review C1: 旧文件上的在途 filter/search 结果不得贴到新文件
         self.filter_job.invalidate();
         self.search_job.invalidate();
@@ -352,6 +423,9 @@ impl LogApp {
     /// `worker_hits` = worker 已算好的增量命中 (review R2: 巨量追平过滤下沉);
     /// None = 本地扫 (同步小追加，毫秒级)。
     pub(crate) fn apply_appended(&mut self, new: LogFile, worker_hits: Option<Vec<u64>>) {
+        // 追加成功落地 = 追新没受阻 (同步/worker 两路都走这里) —— 失败计数清零。
+        // 不在这里刷底栏: 本函数末尾统一 refresh_status。
+        self.tail_fail_streak = 0;
         let old_line_count = self.file.line_count();
         // 重算起点**退一行**: 旧快照末行可能以无换行结尾、被本次追加补全改判
         // (review R1)。计数与过滤必须同起点同区间，否则柱条数字与筛选结果
@@ -369,6 +443,8 @@ impl LogApp {
         // 未就绪 → **什么都不做**: 计数作业交付时会拿它自己的快照与当时的文件
         // 对账 (见 `pickup_levels_job`)。这里若重起作业，一个持续增长的 tail
         // 会把计数一遍遍从头来过 —— 永远算不完，侧栏永远挂在「…」。
+        // D4 阶段标记: 卡顿若停在这里, 恢复后的日志直接指认 tail_levels
+        self.last_phase = phase::TAIL_LEVELS;
         let recomputed = (!self.levels_pending).then(|| {
             levels::update_for_append(
                 &self.file,
@@ -382,6 +458,7 @@ impl LogApp {
             self.level_counts = Arc::new(c);
         }
         // 过滤：先摘掉将被重算区间的旧命中，再合并新命中 (否则重叠行出现两次)
+        self.last_phase = phase::TAIL_FILTER;
         self.drop_filter_hits_from(from);
         match worker_hits {
             Some(hits) => self.merge_filter_hits(hits),
@@ -392,6 +469,7 @@ impl LogApp {
         if self.merge_active().is_none() && self.cur_follow() {
             self.pin_bottom();
         }
+        self.last_phase = phase::TAIL_LAND;
         self.refresh_status();
     }
 
@@ -432,7 +510,7 @@ impl LogApp {
             }
             Err(e) => {
                 // 「索引已取消」= 主动取消，静默; 失败语义按 kind 分流 (保旧行为):
-                // Fresh 失败 notice + 留空态/旧视图; Rebuild/Append 静默，
+                // Fresh 失败 notice + 留空态/旧视图; Rebuild/Append 只记日志，
                 // 文件仍过期，下轮 250ms poll 自然驱动重试。
                 if !e.to_string().contains(INDEX_CANCELLED) {
                     match job.kind() {
@@ -449,8 +527,17 @@ impl LogApp {
                                 NoticeKind::Warn,
                             );
                         }
-                        OpenKind::Rebuild => log::warn!("轮转重建失败：{e:#}"),
-                        OpenKind::Append => log::warn!("tail 追加失败：{e:#}"),
+                        OpenKind::Rebuild => {
+                            log::warn!("轮转重建失败：{e:#}");
+                            // review 并账 (D3): 异步重建失败也是「追新受阻」——
+                            // 文件可 stat 但建不起来时，只记日志会让底栏与「没输出」
+                            // 同形 (spec §0 静默路径第 3 条)。
+                            self.note_tail_failure();
+                        }
+                        OpenKind::Append => {
+                            log::warn!("tail 追加失败：{e:#}");
+                            self.note_tail_failure();
+                        }
                     }
                 }
                 self.refresh_status();

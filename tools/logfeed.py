@@ -14,6 +14,13 @@
                        jsonl = {"ts": "...", "level": "...", "msg": "..."} (表格模式可跟)
     --rotate-every 0   每追加 N 行把目标改名为 "<目标>.1" 并新起空文件
                        (logrotate 形态, 验「轮转不断跟」; 0 = 不轮转)
+    --burst 0          压测: 每拍一次性写入 MIB 兆字节 (0 = 关; 优先级最高,
+                       与 --lines / --giant-line 同给时只按 burst; 不做逐行
+                       打印与轮转; 批内按块流式写, 大块不攒满内存) ——
+                       SPEC-live-tail-liveness D5
+    --giant-line 0     压测: 每拍写一行约 BYTES 字节的巨行 (0 = 关; 取代常规行,
+                       仍按 --rotate-every 轮转; 按 --format 生成合法行,
+                       jsonl 时是合法 JSON) —— 验「单行超大」形态
     --seed 0           随机种子 (0 = 不固定; 非 0 可复现)
 
 行为要点:
@@ -105,10 +112,27 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=0, help="拍数, 0 = 无限")
     ap.add_argument("--format", choices=["log", "iso", "jsonl"], default="log", help="行格式")
     ap.add_argument("--rotate-every", type=int, default=0, help="每 N 行轮转一次, 0 = 不轮转")
+    ap.add_argument(
+        "--burst",
+        type=int,
+        default=0,
+        help="压测: 每拍一次性写入 MIB 兆字节 (0 = 关; 不做逐行打印与轮转)",
+    )
+    ap.add_argument(
+        "--giant-line",
+        type=int,
+        default=0,
+        help="压测: 每拍写一行约 BYTES 字节的巨行 (0 = 关; 取代常规行)",
+    )
     ap.add_argument("--seed", type=int, default=0, help="随机种子, 0 = 不固定")
     args = ap.parse_args()
 
     rng = random.Random(args.seed if args.seed else None)
+
+    # 压测选项优先级: burst > giant-line > 常规逐行 (与 help 一致, 别静默混用)
+    if args.burst > 0 and (args.giant_line > 0 or args.lines != 1):
+        # 纯 ASCII: cmd 代码页下中文会解析错位 (2026-12 修复同款)
+        print("-- NOTE: --burst takes precedence; --giant-line / --lines ignored", flush=True)
 
     # 开局横幅: 打印**绝对路径** + 是否存在 —— 喂错文件 (相对路径/串线) 一眼可见。
     # 必须与 app 里打开的是同一个文件, 否则界面不会动。
@@ -133,24 +157,78 @@ def main() -> int:
             )
             raise SystemExit(2)
 
+    def rotate(fh, note=""):
+        # logrotate 形态: 旧内容改名归档, 目标位新起空文件 (巨行/逐行两态共用)
+        fh.close()
+        backup = args.target + ".1"
+        os.replace(args.target, backup)
+        print(f"-- rotated -> {backup}{note}", flush=True)
+        return open_target()
+
     f = open_target()
     written = 0
     tick = 0
     try:
         while args.count == 0 or tick < args.count:
             tick += 1
+            if args.burst > 0:
+                # 压测形态 (D5): 每拍一整块 —— 造「一轮轮询看得到大增量」的场景。
+                # 分块流式写 (review 并账): 先把整块攒进 list 时 --burst 512 的
+                # 峰值内存可达数 GB, 会先于 app OOM; 对 app 的 stat 观测无影响。
+                target_bytes = args.burst << 20
+                chunk_bytes = 4 << 20
+                size = 0
+                lines = 0
+                pending: list[str] = []
+                pending_bytes = 0
+                while size < target_bytes:
+                    # 批内 tick 递增: 级别按 20/60/300 节奏混入整块
+                    line = make_line(args.format, tick + lines, rng)
+                    pending.append(line)
+                    n = len(line) + 1
+                    pending_bytes += n
+                    size += n
+                    lines += 1
+                    if pending_bytes >= chunk_bytes:
+                        f.write("\n".join(pending) + "\n")
+                        pending.clear()
+                        pending_bytes = 0
+                if pending:
+                    f.write("\n".join(pending) + "\n")
+                written += lines
+                print(f"-- tick {tick}: burst {size} bytes / {lines} lines", flush=True)
+                time.sleep(max(0.0, args.interval))
+                continue
+            if args.giant_line > 0:
+                # 巨行形态 (D5): 单行 Bytes 级 —— 验「列表只有一行但超大」。
+                # 按 --format 生成合法行 (review 并账): jsonl 必须仍是合法 JSON,
+                # 否则表格模式的 schema 识别会被这行打断, 压测结论失真。
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:23]
+                if args.format == "jsonl":
+                    line = json.dumps(
+                        {"ts": ts.replace(" ", "T"), "level": "INFO", "msg": "x" * max(1, args.giant_line)},
+                        ensure_ascii=False,
+                    )
+                elif args.format == "iso":
+                    head = f"{ts.replace(' ', 'T')}Z INFO giant "
+                    line = head + "x" * max(0, args.giant_line - len(head))
+                else:
+                    head = f"{ts} INFO giant "
+                    line = head + "x" * max(0, args.giant_line - len(head))
+                f.write(line + "\n")
+                written += 1
+                print(f"-- tick {tick}: giant line {len(line)} bytes", flush=True)
+                if args.rotate_every > 0 and written % args.rotate_every == 0:
+                    f = rotate(f)
+                time.sleep(max(0.0, args.interval))
+                continue
             for _ in range(max(1, args.lines)):
                 line = make_line(args.format, tick, rng)
                 f.write(line + "\n")
                 written += 1
                 print(line, flush=True)
                 if args.rotate_every > 0 and written % args.rotate_every == 0:
-                    # logrotate 形态: 旧内容改名归档, 目标位新起空文件
-                    f.close()
-                    backup = args.target + ".1"
-                    os.replace(args.target, backup)
-                    f = open_target()
-                    print(f"-- rotated -> {backup} (no more content on {args.target})", flush=True)
+                    f = rotate(f, f" (no more content on {args.target})")
             time.sleep(max(0.0, args.interval))
     except KeyboardInterrupt:
         pass

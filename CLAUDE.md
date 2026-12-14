@@ -11,7 +11,23 @@
   **零 commit 待收**。验收手册 `docs/acceptance-runbook.md` (素材
   `release-archives/log/demo/`, 工具 `tools/logfeed.py`)。跨仓: `danqing-clipboard`
   lock 复钉 `e96d9f7` (634 绿) 一并待收; 本仓 `Cargo.lock` 的 repin 属并行会话。
-  地图剩 `window-resize` / `live-tail-liveness` 两棒。
+  **`window-resize` 五阶段 + 验收全闭** (danqing `edge_resize` 边缘拖拽: 纯函数
+  命中 + drag_resize_window + 缩放光标; 默认关, loglens 显式开; 双路 review 并账
+  修 F1 滚动条让位 + `EDGE_RESIZE_BAND` 导出; danqing 1006 lib) —— **danqing
+  提交推送 + 产品复钉待 repin 会话收口** (工作树 patch 常开).
+  **`live-tail-liveness` build 全闭** (地图最后一棒): 跟随态底栏心跳秒表
+  `· FOLLOW 00:12:34` (累计运行时长, 秒变才刷; 秒表停 = 卡死, 行数不动 + 秒表走
+  = 真没输出) + 连续 8 轮读不到文件 ⇒ `· 追新受阻` + tick 断档 >1s 记
+  「UI 主线程卡顿 + 阶段名」+ `perf tail_poll` + logfeed `--burst`/`--giant-line`
+  压测 + `LOGLENS_DEBUG_STALL_MS` 验收闸 (测试构建恒惰性) —— build 后双路
+  review 均 REQUEST CHANGES → **并账全修** (两层归因 / 心跳错误态闸 / 断档上界
+  30s+预热 / 哨兵串锁节流 / 异步失败计入受阻 / logfeed 分块流式) ——
+  code-simplify 三刀行为零变化 + 不动清单落 spec —— **五阶段 + 验收全闭**
+  (2026-12-14 用户实机「验收通过」F 组七条); **563 绿** (+9 锁, clippy 0),
+  零 commit。**D5 卡死根因未复现** → 按地图 Q3 记欠账落 ROADMAP §四 (复活扳机 =
+  日志阶段名); 地图三模块至此全闭。
+  跨仓收口闸已开: repin 会话两笔复钉已进历史 (但 danqing 又被并行会话前推
+  `bfb3e10`, 复钉会连带拽进 —— 收口时按新 HEAD 重测一轮)。
 - 2026-11-17 (**首个陌生人实付单已判前提③ YES；用户裁转维护**)：11-16 中国陌生买家经 Paddle + WeChat Pay 完成 **$19 Personal 早鸟**付款，KEY 已履约交付，订单标识不进公开文档；详见 `tasks/calibration-30d.md`。当日曾确认 30 天付费复制窗口，随后用户明确提前终止并转维护——两轮可追踪分发未执行、首单获客来源未还原，**不记复制验证成功或失败**。维护/缺陷任务可接，不主动恢复原分发窗口；终止记见 `docs/intent/loglens-first-sale-30d-2026-11-17.md`。
 - 2026-10-30 (**商店侧双上架 + entitlement 全链验收通过 = 前提③通路打通**, commit `38167b9` 已推):
   - **商店包 v1.5.0.0 认证通过已上架**（提交 4，提交当日过）+ **add-on `danqing-log-full`

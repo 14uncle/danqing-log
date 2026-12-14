@@ -178,6 +178,11 @@ enum HeaderHit {
 }
 /// 右侧滚动条宽度。
 const SCROLLBAR_W: f32 = 6.0;
+/// 右缘缩放条带让位 (SPEC-window-resize review F1): 窗户外圈 6px 归 danqing
+/// 边缘拖拽 (`Panel resize`), 竖滚动条整体**内缩** —— 可见拇指与命中带都必须
+/// 落在条带之外, 否则拖拇指会变成窗口缩放。真值取框架常量 (单一来源,
+/// 不许手抄 6.0); 内容右缘 (`text_right` / 行矩形 / 横滚范围) 全部按此收窄。
+const EDGE_GUTTER: f32 = danqing::EDGE_RESIZE_BAND;
 /// 滚动条拇指最小长度 (竖条取高度, 横条取宽度)。
 ///
 /// **2026-09-15 用户实机裁定后由 24 提到 48**: 当时那根竖条上是
@@ -231,7 +236,7 @@ fn v_scroll(area: Rect, rows_top: f32, list_h: f32, count: u64, top_row: f64) ->
     let thumb_h = (list_h * ratio).max(THUMB_MIN_H).min(list_h);
     let span = (list_h - thumb_h).max(0.0);
     let t = (top_row / max_top).clamp(0.0, 1.0) as f32;
-    let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+    let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
     Some(VScroll {
         hit: Rect::from_xywh(
             track_x - (SCROLLBAR_HIT_W - SCROLLBAR_W),
@@ -1264,7 +1269,7 @@ impl LogView {
     /// 判据取「条能出现的位置」而非「条此刻存在」: 宁可多算一次, 不可漏掉 ——
     /// 条不存在时 `bars()` 会返回 `None`, 后面的逻辑本来就出不来结果。
     fn near_bar(area: Rect, list_bottom: f32, p: Point) -> bool {
-        let right = area.origin.x + area.size.width - SCROLLBAR_HIT_W;
+        let right = area.origin.x + area.size.width - SCROLLBAR_HIT_W - EDGE_GUTTER;
         p.x >= right || p.y >= list_bottom - SCROLLBAR_HIT_W
     }
 
@@ -1395,7 +1400,7 @@ impl LogView {
     /// 文本区右缘。同 [`Self::text_x`]: paint 与滚动条命中必须同源
     /// (T17 的横条可拖区就压在这儿)。
     fn text_right(area: Rect) -> f32 {
-        area.origin.x + area.size.width - SCROLLBAR_W - 6.0
+        area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER
     }
 
     /// 列表区内的相对 y → 显示行。**与 paint 的行锚定同源** (paint 逐行递增,
@@ -2047,8 +2052,12 @@ impl Widget for LogView {
                 if y + ROW_HEIGHT <= rows_top {
                     continue;
                 }
-                let row_rect =
-                    Rect::from_xywh(area.origin.x, y, area.size.width - SCROLLBAR_W, ROW_HEIGHT);
+                let row_rect = Rect::from_xywh(
+                    area.origin.x,
+                    y,
+                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
+                    ROW_HEIGHT,
+                );
                 // 选中 (底色 + 左 accent 条) → hover —— 层级与单文件一致。
                 if pos == self.selected && self.focused {
                     rects.push_rect(row_rect, row_band_bg(self.theme), 0.0);
@@ -2150,7 +2159,7 @@ impl Widget for LogView {
                 row_y,
                 |j| self.line_at(j).1 > 0,
                 area.origin.x,
-                area.size.width - SCROLLBAR_W,
+                area.size.width - SCROLLBAR_W - EDGE_GUTTER,
             ) {
                 rects.push_rect(block, expand_block_bg(self.theme), 0.0);
             }
@@ -2171,8 +2180,12 @@ impl Widget for LogView {
                 // 奇数显示行, 绝对行号奇偶, 滚动时不游动)
                 // → 命中行底 (hit_row_bg, 弱一档) → 选中 (底色 + 左侧 3px 强调条)
                 // → hover (永画, 压过命中行底 —— 「指针现在在哪」必须盖过「搜索留下的痕迹」)
-                let row_rect =
-                    Rect::from_xywh(area.origin.x, y, area.size.width - SCROLLBAR_W, ROW_HEIGHT);
+                let row_rect = Rect::from_xywh(
+                    area.origin.x,
+                    y,
+                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
+                    ROW_HEIGHT,
+                );
                 let (line_no, sub_off) = self.line_at(i);
                 let is_sub_row = sub_off > 0;
                 // 展开块底色已在上面整层铺完 (2026-09-13): 子行原先与真实行长得一模一样
@@ -2199,7 +2212,7 @@ impl Widget for LogView {
                                 Rect::from_xywh(
                                     area.origin.x,
                                     y,
-                                    area.size.width - SCROLLBAR_W,
+                                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
                                     ROW_HEIGHT,
                                 ),
                                 hit_row_bg(self.theme),
@@ -2513,7 +2526,7 @@ impl Widget for LogView {
         // 滚动条: 拇指尺寸 ∝ 视口/全文, 位置 ∝ top_row (显示行域)
         // 几何走 `v_scroll` 单点 (T17) —— 拖拽是它的逆运算, 两处各推一份会漂。
         if let Some(sb) = v_scroll(area, rows_top, list_h, count, self.top_row) {
-            let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+            let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
             rects.push_rect(
                 Rect::from_xywh(track_x, sb.track_top, SCROLLBAR_W, list_h),
                 th.divider(),
@@ -2820,8 +2833,13 @@ impl Widget for LogView {
                 };
                 if dx != 0.0 {
                     // event 无 TextBatch, 视口宽用最小行号槽近似; 钳制目标随 max_seen 生长
-                    let viewport_w =
-                        (area.size.width - GUTTER_MIN - GUTTER_GAP - SCROLLBAR_W - 16.0).max(1.0);
+                    let viewport_w = (area.size.width
+                        - GUTTER_MIN
+                        - GUTTER_GAP
+                        - SCROLLBAR_W
+                        - EDGE_GUTTER
+                        - 16.0)
+                        .max(1.0);
                     self.x_offset.set(clamp_x(
                         self.x_offset.get() - dx * 40.0,
                         self.max_seen.get(),
@@ -4604,6 +4622,40 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// SPEC-window-resize review F1 回归锁: 竖滚动条**不得贴窗缘** —— 可见拇指与
+    /// 命中带都要让出右缘 6px 缩放条带 (`danqing::EDGE_RESIZE_BAND`), 否则拖拇指
+    /// 会变成窗口缩放。A/B: 摘 EDGE_GUTTER → 命中带右缘 == area.right → 精确红。
+    #[test]
+    fn vertical_scrollbar_keeps_clear_of_edge_resize_band() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-edge-clear-{}.log", std::process::id()));
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let mut v = LogView::new();
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let sb = v_scroll(area, rows_top, list_h, 100, 0.0).unwrap();
+        let right = area.origin.x + area.size.width;
+        let hit_right = sb.hit.origin.x + sb.hit.size.width;
+        assert!(
+            hit_right <= right - EDGE_GUTTER,
+            "命中带右缘 {hit_right} 须 ≤ 窗缘 − {EDGE_GUTTER} (缩放条带宽)"
+        );
+        let thumb_right = sb.hit.origin.x + sb.hit.size.width - (SCROLLBAR_HIT_W - SCROLLBAR_W);
+        assert!(
+            thumb_right <= right - EDGE_GUTTER,
+            "可见拇指右缘 {thumb_right} 同样须让出条带"
+        );
+        assert_eq!(
+            EDGE_GUTTER,
+            danqing::EDGE_RESIZE_BAND,
+            "让位宽 = 框架条带宽 (单一来源)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     /// 腿 B 色块锁: Info 时底栏画 `surface_variant` 衬底圆角块, 几何包住文案
     /// (宽 = 文案宽+12 横向 padding, 高 = 状态栏-6), 落在底栏带内。
     /// 画面上还有其他 surface_variant 面 (表头底) —— 用尺寸谓词挑出色块。
@@ -4896,7 +4948,7 @@ mod tests {
         let mut texts = TextBatch::new();
         let mut rects = RectBatch::new();
         v.paint(area, &mut rects, &mut texts);
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let got = rects.instance_rects();
         let colors = rects.instance_colors();
         got.iter()
@@ -4945,7 +4997,7 @@ mod tests {
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         let (rows_top, list_h) = list_geom(&v, area);
         let sb = v_scroll(area, rows_top, list_h, v.display_count(), 0.0).unwrap();
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let grab_point = Point::new(track_x + SCROLLBAR_W / 2.0, sb.thumb_y + sb.thumb_h / 2.0);
 
         let mut msgs = danqing::widget::MsgQueue::new();
@@ -5115,7 +5167,7 @@ mod tests {
         let (mut v, path) = scroll_fixture("cursor");
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         let (rows_top, _list_h) = list_geom(&v, area);
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let mut msgs = danqing::widget::MsgQueue::new();
 
         v.event(
@@ -6033,7 +6085,7 @@ mod tests {
         let sel = th.selection();
         let accent = th.accent();
         let row0_y = HEADER_H; // 表格模式有表头
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let accent_rect = Rect::from_xywh(0.0, row0_y, 3.0, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
@@ -6067,7 +6119,7 @@ mod tests {
 
         let hover = row_hover_bg(crate::config::AppTheme::Light);
         let row0_y = HEADER_H;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
         let has_hover = rects_vec
@@ -6099,7 +6151,7 @@ mod tests {
         let hit = hit_row_bg(crate::config::AppTheme::Light);
         let hover = row_hover_bg(crate::config::AppTheme::Light);
         let row0_y = HEADER_H;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
 
@@ -6155,8 +6207,8 @@ mod tests {
         let sel = th.selection();
         let row0_y = HEADER_H;
         let row1_y = HEADER_H + ROW_HEIGHT;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
-        let row1_rect = Rect::from_xywh(0.0, row1_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
+        let row1_rect = Rect::from_xywh(0.0, row1_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
 

@@ -19,8 +19,8 @@
 | Module id | 职责 | 依赖 | 状态 |
 |---|---|---|---|
 | `live-tail-follow` | 实时追新自动钉底 (默认跟随 + stick-to-bottom; 单文件 + 合并时间线) | — | **已闭环** (2026-12-14 验收通过; 触发后续 `SPEC-bottom-clamp.md` 同验) |
-| `window-resize` | 无边框窗口边缘拖拉调整大小 (danqing 框架层, 跨仓联动) | — | spec 未起 |
-| `live-tail-liveness` | 卡死定根因修复 + 「卡了 vs 没输出」可辨 (追新心跳/状态指示) | — (T0 复现闸) | spec 未起 |
+| `window-resize` | 无边框窗口边缘拖拉调整大小 (danqing 框架层, 跨仓联动) | — | **已实现 + 已验收** (2026-12-14; 跨仓提交推送 + 产品复钉挂起待 repin 会话) |
+| `live-tail-liveness` | 卡死定根因修复 + 「卡了 vs 没输出」可辨 (追新心跳/状态指示) | — (T0 复现闸) | **已实现 + 已验收** (2026-12-14 验收通过; 卡死根因未复现 → 欠账落 ROADMAP §四) |
 
 **Build order: `live-tail-follow` → `window-resize` → `live-tail-liveness`**
 (主诉求先行; window-resize 全独立可穿插; liveness 根因未知带发现闸收尾。
