@@ -390,6 +390,10 @@ pub struct MergeState {
     /// 展开态: ExpandMap 键 = pack_key(src, file_line)。
     pub expanded: ExpandMap,
     pub follow: bool,
+    /// 视口可见行数镜像 (SPEC-bottom-clamp D3): 应用层逐帧写 (paint 探针),
+    /// `pin_tail` 据它钉**视觉底**。默认 1.0 = 旧口径 (row_count−1), 与 app 探针
+    /// 初值同规 —— 未镜像前的行为与从前等价。
+    pub viewport_rows: f64,
 }
 
 impl MergeState {
@@ -410,6 +414,7 @@ impl MergeState {
             bookmarks: BTreeSet::new(),
             expanded: ExpandMap::new(),
             follow: false,
+            viewport_rows: 1.0,
         }
     }
 
@@ -685,10 +690,13 @@ impl MergeState {
     }
 
     /// 跟随钉尾 (腿 F/T7): 合并时间线尾部 = 最新事件处 (单文件 toggle_follow 同款)。
+    /// SPEC-bottom-clamp D3: 落点钉**视觉底** (`top = count − 可见行`), 选中仍末行
+    /// (选中 ≠ 落点); 镜像默认 1.0 时与旧式 `last` 等价。**公式须与
+    /// `LogApp::max_top` 同式** —— 两处真身, 改一处必改另一处。
     pub fn pin_tail(&mut self) {
         let last = self.row_count().saturating_sub(1);
         self.selected = last;
-        self.top_row = last as f64;
+        self.top_row = (self.row_count() as f64 - self.viewport_rows).max(0.0);
     }
 
     /// 单源增量合流 (腿 F/T7): 该源新行进 ts 向量 (extract_append) + 索引插入

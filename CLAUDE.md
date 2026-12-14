@@ -4,6 +4,15 @@
 
 ## 状态
 
+- 2026-12-14 (**live-tail 两批闭环, 人工验收通过**): 论坛反馈批 `live-tail-follow`
+  (默认跟随/落点状态机/合并同语义) + 触发后续 `bottom-clamp` (贴底钳制: 视觉底
+  = count−可见行, 毫行定点探针, 两界合并) —— spec→plan→build→review(双路
+  REQUEST CHANGES→全修)→**用户实机验收通过**; 测试 521→**548** 绿, clippy 0,
+  **零 commit 待收**。验收手册 `docs/acceptance-runbook.md` (素材
+  `release-archives/log/demo/`, 工具 `tools/logfeed.py`)。跨仓: `danqing-clipboard`
+  lock 复钉 `e96d9f7` (634 绿) 一并待收; 本仓 `Cargo.lock` 的 repin 属并行会话。
+  地图剩 `window-resize` / `live-tail-liveness` 两棒。
+- 2026-11-17 (**首个陌生人实付单已判前提③ YES；用户裁转维护**)：11-16 中国陌生买家经 Paddle + WeChat Pay 完成 **$19 Personal 早鸟**付款，KEY 已履约交付，订单标识不进公开文档；详见 `tasks/calibration-30d.md`。当日曾确认 30 天付费复制窗口，随后用户明确提前终止并转维护——两轮可追踪分发未执行、首单获客来源未还原，**不记复制验证成功或失败**。维护/缺陷任务可接，不主动恢复原分发窗口；终止记见 `docs/intent/loglens-first-sale-30d-2026-11-17.md`。
 - 2026-10-30 (**商店侧双上架 + entitlement 全链验收通过 = 前提③通路打通**, commit `38167b9` 已推):
   - **商店包 v1.5.0.0 认证通过已上架**（提交 4，提交当日过）+ **add-on `danqing-log-full`
   $29.99 已上架**（耐用品；企业版 $59 不进商店，仍走 Paddle）→ 线上商店版自此有付费入口
@@ -1129,6 +1138,8 @@
 - 意图 (UI 视觉重构的约束与裁决): `docs/intent/ui-redesign.md`
 - **功能对齐 / 缺口 / 创新分类总表 (写任何对外文案前必读)**: `docs/FEATURE-MATRIX.md`
   (2026-09-28 落盘; 另含「禁止声称清单」入口与两条新识别缺口)
+- **人工验收手册 (素材/工具/分步步骤)**: `docs/acceptance-runbook.md` (2026-12-14;
+  live-tail + 贴底钳制两批验收; 喂料工具 `tools/logfeed.py`, 素材 `release-archives/log/demo/`)
 - 框架规则: `../danqing/CLAUDE.md`
 - 农场跨仓约定: `../CLAUDE.md`
 

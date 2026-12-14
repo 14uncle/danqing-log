@@ -236,8 +236,19 @@ impl LogApp {
         self.search_elapsed = None;
         self.expanded = ExpandMap::new();
         self.sub_rows.clear();
-        self.set_top(0.0);
-        self.set_selected(0);
+        // SPEC-live-tail-follow D2 修订③ (review 红队#4/五轴#3): 单文件生命周期
+        // 落点只在单文件视图可见时写视图 —— 重建 job 在途期间用户可能已进合并,
+        // 合并视口/跟随不得被单文件名下的落点踩 (单文件落点留待退出合并后随
+        // 滚动自然钳制, 既有形态)。在跟 → 重建后钉底保持 (logrotate 不断跟);
+        // 非跟随照旧落顶 (无条件脱钉, 不做谓词 —— ≤1 行退化防反钉)。
+        if self.merge_active().is_none() {
+            if self.follow {
+                self.pin_bottom();
+            } else {
+                self.top_row = 0.0;
+                self.selected = 0;
+            }
+        }
         self.set_notice("文件已截断/轮转".into(), NoticeKind::Warn);
     }
 
@@ -296,8 +307,6 @@ impl LogApp {
         self.load_state_for_current_file();
         self.adopt_level_column(level_column);
         self.launch_levels_job();
-        self.set_top(0.0);
-        self.set_selected(0);
         self.filtered = None;
         self.filter_applied.clear();
         self.filter_landed.clear();
@@ -318,7 +327,16 @@ impl LogApp {
         // (plan 核实⑤次序陷阱，锁 `bookmarks_are_per_path_and_apply_fresh_replaces_with_memory`)。
         self.expanded = ExpandMap::new();
         self.sub_rows.clear();
-        self.follow = false;
+        // ── SPEC-live-tail-follow D1-A: fresh 打开落**底部** + 默认钉底跟随 ──
+        // (tail 语义: 日志排障默认看最新, 从头读 Home 一键)。落点必须放
+        // expanded/sub_rows 清场**之后** —— 否则 display_count 吃旧展开图钉到
+        // 幽灵行 (plan 核实⑤次序陷阱同族)。workspace 兜正 Single: 拾取窗口内
+        // 用户可能已切合并 (reload_file:246 同款先例 —— 打开=回单文件工作区),
+        // 路由写入才落对地方。
+        // A/B: 换回落顶 + follow=false → `fresh_open_lands_at_bottom_and_follows` 红。
+        self.workspace = Workspace::Single;
+        self.pin_bottom();
+        self.set_follow(true);
         self.notice = None;
         self.notice_until = None;
         // **把焦点送进列表** (T14 之后高亮只在持焦时画): 不送的话，打开文件看到的
@@ -369,9 +387,10 @@ impl LogApp {
             Some(hits) => self.merge_filter_hits(hits),
             None => self.append_filter_hits(from),
         }
-        if self.follow {
-            self.set_top(self.max_top());
-            self.set_selected(self.display_count().saturating_sub(1));
+        // SPEC-live-tail-follow D2 修订③: 单文件追加落点只在单文件视图可见时
+        // 钉底; 合并期 (在途 Append 晚到) 只做簿记, 合并视口/跟随零触碰。
+        if self.merge_active().is_none() && self.cur_follow() {
+            self.pin_bottom();
         }
         self.refresh_status();
     }

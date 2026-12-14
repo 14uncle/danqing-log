@@ -44,6 +44,7 @@ mod view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -289,6 +290,10 @@ pub(crate) struct LogApp {
     path: PathBuf,
     /// 跟随模式：新行到达自动滚底 (F 键 toggle)。
     follow: bool,
+    /// 视口行数探针 (SPEC-bottom-clamp D1): [`view::LogView`] paint 每帧写入可见
+    /// 行数, [`Self::max_top`] 读它算视觉底。初值 1 ⇒ 首帧前与旧口径 (count−1)
+    /// 等价; 全在 UI 线程读写, Relaxed 足够。
+    viewport: Arc<AtomicU32>,
     /// 上次 stat 轮询时刻 (250ms 节流)。
     last_stat_poll: Instant,
     /// 底栏提示 (截断/轮转等一次性事件)。
@@ -429,10 +434,10 @@ pub(crate) enum Msg {
     /// 有意的：① 它是绝对定位，拖拽是「拇指在哪内容就在哪」而不是增量;
     /// ② 它**不动 `selected`** —— 抓滚动条是「看」不是「选」, 见 todo T17 不变量 ③。
     ///
-    /// `at_bottom` = 目标就在**条能被拖到的最底**。它存在只为一个理由：跟随态下
-    /// app 的 `top_row` 用 `count-1` 口径，而条能表达的最大值是 `count-可见行数`
-    /// —— 两者不等，直接比 `top < top_row` 会把「在底部碰一下条」误判成「向上看」
-    /// 而**静默脱掉 FOLLOW** (T17 review 抓出来的)。带上这一位，判断才有据可依。
+    /// `at_bottom` = 目标就在**条能被拖到的最底**。两界已在 SPEC-bottom-clamp D2
+    /// 合并 (app `max_top()` 与条几何同值), 本旗转型为**浮点防御位**: 条底反算
+    /// 与探针毫行舍入差 ≤5e-4 行, 无此位时「拖到条底」可能被判成离底而静默
+    /// 脱掉 FOLLOW (T17 review 抓出来的形态)。摘掉它不改变生产行为。
     ScrollTo {
         top: f64,
         at_bottom: bool,
@@ -660,6 +665,7 @@ impl LogApp {
             focus_target: None,
             path: PathBuf::new(),
             follow: false,
+            viewport: Arc::new(AtomicU32::new(1)),
             last_stat_poll: Instant::now(),
             notice: None,
             notice_until: None,
@@ -963,9 +969,70 @@ impl LogApp {
         }
     }
 
-    /// 最大首行：保守取 count-1 (尾部可滚出少量空白，POC 不追求贴底钳制)。
+    /// 最大首行 = **视觉贴底** (SPEC-bottom-clamp D2): `count − 可见行数` (sat 0)。
+    /// 与滚动条几何底**同式同值** (两界合并, 含小数半行 —— 拖到条底 = 内容贴底
+    /// 无留白)。探针初值 1 行 ⇒ 首帧前与旧口径 (count−1) 等价。
     fn max_top(&self) -> f64 {
-        self.display_count().saturating_sub(1) as f64
+        (self.display_count() as f64 - self.viewport_rows()).max(0.0)
+    }
+
+    /// 视口可见行数 (毫行定点 ÷1000; paint 写入的探针值; ≥1 行)。SPEC-bottom-clamp D1。
+    fn viewport_rows(&self) -> f64 {
+        f64::from(self.viewport.load(Ordering::Relaxed).max(1000)) / 1000.0
+    }
+
+    /// 当前工作区的跟随态 (Merge 读 bundle, Single 读自身字段 —— SPEC-live-tail-follow
+    /// D4 路由)。旧实现读写直落 `self.follow`, 合并滚动从不脱钉、End 串单文件
+    /// flag 两缺口的根源就在此未路由。写侧 [`Self::set_follow`]。
+    fn cur_follow(&self) -> bool {
+        match self.merge_active() {
+            Some(m) => m.follow,
+            None => self.follow,
+        }
+    }
+
+    /// 写跟随态 (路由到当前工作区)。
+    fn set_follow(&mut self, v: bool) {
+        match self.merge_active_mut() {
+            Some(m) => m.follow = v,
+            None => self.follow = v,
+        }
+    }
+
+    /// 钉底: 落点与选中移到当前工作区的尾部 (合并 = 时间线尾, 单文件 = 末显示行;
+    /// 与 `merge_view::pin_tail` 同语义, 走路由访问器免双份真身)。
+    fn pin_bottom(&mut self) {
+        self.set_top(self.max_top());
+        self.set_selected(self.display_count().saturating_sub(1));
+    }
+
+    /// 「正在看尾部」的单点判定: 数值底 (`top >= max_top`) 或滚动条几何底
+    /// (`hint` = 拇指触底)。两界已在 SPEC-bottom-clamp D2 合并, hint 只剩
+    /// 毫行舍入的浮点防御 (`Msg::ScrollTo` 注释之由), 摘掉不改变生产行为。
+    /// **判定只住这里** —— 家族病史: 同一判定多处手抄必漂。
+    fn at_bottom_now(&self, hint: bool) -> bool {
+        hint || self.cur_top() >= self.max_top()
+    }
+
+    /// 落点同步跟随 (D2): 移动落点的路径收尾调它 —— follow = 「正在看尾部」。
+    /// 变化才写 + 刷状态栏 (写态与 refresh 成对收口, 家族⑤次序纪律)。
+    fn sync_follow(&mut self, hint: bool) {
+        let at_bottom = self.at_bottom_now(hint);
+        if at_bottom != self.cur_follow() {
+            self.set_follow(at_bottom);
+            self.refresh_status();
+        }
+    }
+
+    /// 意图类导航的无条件脱钉 (SPEC-live-tail-follow D2 修订②, review 并账):
+    /// 用户去看某个**具体目标** (点行/展开/Home/跳命中/跳书签/追踪) ——
+    /// follow =「正在看尾部」不再成立, 无条件落 false。不做落点谓词: ≤1 行
+    /// 显示集上谓词恒真会把手动脱钉重新点燃 (红队#3)。
+    fn unfollow_reading_intent(&mut self) {
+        if self.cur_follow() {
+            self.set_follow(false);
+            self.refresh_status();
+        }
     }
 
     /// 显示行 → (文件行，子行偏移)。偏移 0 = 文件行本身。
@@ -990,6 +1057,11 @@ impl LogApp {
             self.expanded.collapse(file_line);
             self.sub_rows.remove(&file_line);
             self.expand_rev += 1; // 显示行映射已变 → LogView 选区守卫
+            // SPEC-live-tail-follow D2 修订①/② (review 红队#5): 折叠后行集骤减
+            // → top 钳回真底 (旧: 不夹, 跟随态折叠出列表空白 + FOLLOW 还亮着)。
+            self.set_top(clamp_top(self.cur_top(), self.max_top()));
+            // 展开/折叠 = 看具体行 → 无条件脱钉 (下一拍追加不拽走读子行的人)。
+            self.unfollow_reading_intent();
             return;
         }
         let raw = self.file.line(file_line);
@@ -1003,26 +1075,18 @@ impl LogApp {
         self.expanded.expand(file_line, rows.len());
         self.sub_rows.insert(file_line, rows);
         self.expand_rev += 1;
+        // 展开 = 读子行 (看具体行) → 无条件脱钉 (D2 修订②)。
+        self.unfollow_reading_intent();
     }
 
-    /// F 键：跟随 toggle。开启时跳到当前底部 (从此跟随新行)。
+    /// F 键：跟随 toggle。开启时跳到当前工作区底部 (从此跟随新行) ——
+    /// 路由后合并/单文件同一支 (合并 = 钉时间线尾, T7 语义不变; 新行合流在
+    /// `merge_view::append_source` / `apply_appended` 内钉)。
     fn toggle_follow(&mut self) {
-        if self.workspace == Workspace::Merge {
-            // T7 (腿 F): 合并跟随接通 —— 钉时间线尾 (最新事件处); 新行合流时
-            // append_source 内钉 (pin_tail), 与单文件「跟随新行」同语义。
-            if let Some(m) = self.merge_active_mut() {
-                m.follow = !m.follow;
-                if m.follow {
-                    m.pin_tail();
-                }
-            }
-            self.refresh_status();
-            return;
-        }
-        self.follow = !self.follow;
-        if self.follow {
-            self.set_top(self.max_top());
-            self.set_selected(self.display_count().saturating_sub(1));
+        let on = !self.cur_follow();
+        self.set_follow(on);
+        if on {
+            self.pin_bottom();
         }
         self.refresh_status();
     }
@@ -1031,9 +1095,10 @@ impl LogApp {
 }
 
 /// top_row 钳制到 [0, max_top]。独立成函数供单测。
-fn clamp_top(top: f64, line_count: u64) -> f64 {
-    let max = line_count.saturating_sub(1) as f64;
-    top.clamp(0.0, max)
+/// SPEC-bottom-clamp D2: 上界改传**视觉底** (`Self::max_top()`, 两界合并后的
+/// 单一口径 —— 旧 `line_count` 参数与调用点全部退役)。
+fn clamp_top(top: f64, max_top: f64) -> f64 {
+    top.clamp(0.0, max_top)
 }
 
 /// 滚轮 delta → 要滚的显示行数 (**单一换算点**, T17)。
@@ -1308,29 +1373,37 @@ impl App for LogApp {
                 }
             }
             Msg::ScrollRows(d) => {
-                // 用户向上滚动 → 脱离跟随 (不打扰阅读)
-                if d < 0.0 && self.follow {
-                    self.follow = false;
-                    self.refresh_status();
+                let before = self.cur_top();
+                self.set_top(clamp_top(before + d, self.max_top()));
+                let moved = self.cur_top() != before;
+                // 方向键滚动时选中跟随首行，底栏读数即当前位置 —— **只在真滚动
+                // 时**改选中 (底位按 ↓ 不挪选中: pin 定的末行不该漂到首可见行,
+                // Ctrl+C 行拷贝/书签起点随之变 —— review 红队#3)。
+                if moved {
+                    self.set_selected(self.cur_top() as u64);
                 }
-                self.set_top(clamp_top(self.cur_top() + d, self.display_count()));
-                // 方向键滚动时选中跟随首行，底栏读数即当前位置
-                self.set_selected(self.cur_top() as u64);
+                // SPEC-live-tail-follow D2: 落点唯一决定跟随。**短文件防重燃**
+                // (review 红队#2): count ≤ 可见行时谓词恒真, 滚动一下 (画面不动)
+                // 会把手动脱钉重新点燃 —— 只在真滚动或显示集溢视口时同步。
+                if moved || self.max_top() > 0.0 {
+                    self.sync_follow(false);
+                }
             }
             Msg::ScrollTo { top, at_bottom } => {
-                // 往回 (上) 拖 = 想回头看 → 停止跟随 (与滚轮同规，别把用户拽回底部)。
-                // **拖到条底不算往回** —— 见枚举上的注释：跟随态的 `top_row` 比条能
-                // 表达的底还大，不排除这一格就会「在底部碰一下条 → FOLLOW 没了」。
-                if !at_bottom && top < self.cur_top() && self.follow {
-                    self.follow = false;
-                    self.refresh_status();
-                }
                 // **不动 `selected`**: 抓滚动条是「看」不是「选」(T17 不变量 ③)。
-                self.set_top(clamp_top(top, self.display_count()));
+                self.set_top(clamp_top(top, self.max_top()));
+                // SPEC-live-tail-follow D2: 落点唯一决定跟随 —— 往回拖脱钉/拖到条底
+                // 重钉 (或保持)。`at_bottom` = 拇指触底几何旗; 两界已合并
+                // (bottom-clamp D2), 此旗只剩毫行舍入的浮点防御 (见枚举注释)。
+                self.sync_follow(at_bottom);
             }
             Msg::Select(row) => {
                 if row < self.display_count() {
                     self.set_selected(row);
+                    // SPEC-live-tail-follow D2 修订① (review 红队#2): 点行 = 看
+                    // 具体行 (读意图) → 脱钉 —— 否则默认跟随下 250ms 内的追加
+                    // 会把选中拽到末行 (Ctrl+C 错行)。
+                    self.unfollow_reading_intent();
                 }
             }
             Msg::ToggleExpand(row) => {
@@ -1340,15 +1413,15 @@ impl App for LogApp {
             Msg::GotoStart => {
                 self.set_top(0.0);
                 self.set_selected(0);
+                // SPEC-live-tail-follow D2 修订②: 意图回顶类**无条件脱钉**
+                // (谓词在 ≤1 行显示集上恒真, 会把手动脱钉重新点燃 —— 红队#3)。
+                self.unfollow_reading_intent();
             }
             Msg::GotoEnd => {
-                self.set_top(self.max_top());
-                self.set_selected(self.display_count().saturating_sub(1));
-                // End 跳底自动恢复跟随
-                if !self.follow {
-                    self.follow = true;
-                    self.refresh_status();
-                }
+                self.pin_bottom();
+                // SPEC-live-tail-follow D2: 跳底即「看尾部」→ 重钉 (变化才刷;
+                // 路由 —— 合并开合并跟随, 不串单文件 flag)。
+                self.sync_follow(false);
             }
             // ---- v1 真 TextInput 栏 ----
             Msg::ApplyFilter(q) => self.apply_filter(q),
@@ -1484,7 +1557,7 @@ impl App for LogApp {
                                     ),
                                     0,
                                 )
-                                .fill(view::LogView::new(), 1),
+                                .fill(view::LogView::with_viewport(self.viewport.clone()), 1),
                             1,
                         ),
                 )
@@ -1796,6 +1869,20 @@ impl App for LogApp {
 
     /// 心跳拾取异步作业结果 (OnDemand 可见态 ~60fps tick, 完成至显示 ≤16ms)。
     fn tick(&mut self, _ctx: &AnimationCtx) {
+        // SPEC-bottom-clamp D2 (review 红队#1 修): 跟随 = 「看尾部」 ⇒ 每帧把
+        // top 钉回视觉底, **涨缩都自愈** —— 缩窗使 max_top 变大时不重钉会把最新
+        // 行滚出视口, 静态文件永不恢复 (只钳扩窗方向是单向的)。非跟随只收敛
+        // 越界 (扩窗后 top > max)。路由访问器 ⇒ 单文件/合并双工作区一钳全覆盖。
+        let max = self.max_top();
+        if self.cur_follow() || self.cur_top() > max {
+            self.set_top(max);
+        }
+        // SPEC-bottom-clamp D3: 视口行数镜像进合并 bundle (merge 内部 pin_tail
+        // 直设 m.top_row, 拿不到 app 探针; 逐帧同步保持同值)。
+        let rows = self.viewport_rows();
+        if let Some(m) = self.merge.as_mut() {
+            m.viewport_rows = rows;
+        }
         self.expire_notice();
         self.pickup_open_job();
         self.pickup_levels_job();
@@ -1819,13 +1906,7 @@ impl App for LogApp {
             self.handle_export_result(r);
         }
         if let Some(out) = self.filter_job.poll() {
-            self.filter_pending = false;
-            self.filter_landed = self.filter_applied.clone();
-            self.filtered = Some(Arc::new(out.lines));
-            self.filter_elapsed = Some(out.elapsed);
-            self.set_top(0.0);
-            self.set_selected(0);
-            self.refresh_status();
+            self.land_filter_result(out);
         }
         if let Some(out) = self.search_job.poll() {
             let mut nav = SearchNav::new(Arc::new(out.hits), out.total);
@@ -1837,7 +1918,11 @@ impl App for LogApp {
             let first = nav.jump_first_from(from);
             self.search = Some(nav);
             if let Some(hit) = first {
-                self.jump_to_file_line(hit);
+                // D2 修订③ (review 红队#1): 合并期落单文件搜索跳转不踩合并视口
+                // (命中行按单文件显示行算, 跳进合并视图必是错行)。
+                if self.merge_active().is_none() {
+                    self.jump_to_file_line(hit);
+                }
             }
             self.refresh_status();
         }

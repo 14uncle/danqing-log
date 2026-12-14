@@ -277,8 +277,10 @@ impl LogApp {
             }
         }
         self.rebuild_expands(&s.expands);
-        self.set_top(0.0);
-        self.set_selected(0);
+        // 意图回顶类: 直写 single 字段 + 无条件脱钉 (D2 修订②③, review 并账)。
+        self.top_row = 0.0;
+        self.selected = 0;
+        self.follow = false;
         self.session_selected = Some(s.name.clone());
     }
 

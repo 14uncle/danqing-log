@@ -103,8 +103,10 @@ impl LogApp {
             self.filtered = None;
             self.filter_landed.clear();
             self.filter_elapsed = None;
-            self.set_top(0.0);
-            self.set_selected(0);
+            // 意图回顶类: 直写 single 字段 + 无条件脱钉 (D2 修订②③)。
+            self.top_row = 0.0;
+            self.selected = 0;
+            self.follow = false;
             self.refresh_status();
             return;
         }
@@ -131,8 +133,27 @@ impl LogApp {
         self.filter_landed.clear();
         self.filter_elapsed = None;
         self.filtered = None;
-        self.set_top(0.0);
-        self.set_selected(0);
+        // 意图回顶类: 直写 single 字段 + 无条件脱钉 (D2 修订②③)。
+        self.top_row = 0.0;
+        self.selected = 0;
+        self.follow = false;
+        self.refresh_status();
+    }
+
+    /// 过滤作业交卷 (tick 拾取后落点; 抽成方法供锁直喂 —— 注入惯例不起线程)。
+    /// SPEC-live-tail-follow D2: 过滤重建落顶 = 离底 → 脱钉。
+    pub(crate) fn land_filter_result(&mut self, out: FilterOutcome) {
+        self.filter_pending = false;
+        self.filter_landed = self.filter_applied.clone();
+        self.filtered = Some(Arc::new(out.lines));
+        self.filter_elapsed = Some(out.elapsed);
+        // SPEC-live-tail-follow D2 修订②③ (review 并账): 单文件生命周期落点
+        // **直写 single 字段** —— 不经工作区路由 (合并期 job 晚到不得踩合并
+        // 视口/跟随); 意图回顶类**无条件脱钉** (≤1 行显示集上谓词恒真会把
+        // 手动脱钉重新点燃 —— 红队#3)。
+        self.top_row = 0.0;
+        self.selected = 0;
+        self.follow = false;
         self.refresh_status();
     }
 
@@ -206,11 +227,12 @@ impl LogApp {
     /// 跳到命中行 (置视口中部，选中跟随)。
     pub(crate) fn jump_to_file_line(&mut self, file_line: u64) {
         let row = self.display_row_of(file_line);
-        self.set_top(clamp_top(
-            row as f64 - PAGE_ROWS / 2.0,
-            self.display_count(),
-        ));
+        self.set_top(clamp_top(row as f64 - PAGE_ROWS / 2.0, self.max_top()));
         self.set_selected(row);
+        // SPEC-live-tail-follow D2 修订② (review 并账): 跳**具体命中** = 意图类
+        // 导航 → 无条件脱钉 (谓词在 ≤1 行显示集上恒真会反钉; 「落点唯一决定」
+        // 只对位置类成立)。路由 —— 合并/单文件同语义。
+        self.unfollow_reading_intent();
     }
 
     pub(crate) fn next_hit(&mut self) {
@@ -297,6 +319,8 @@ impl LogApp {
 
     /// `'` / Ctrl+G: 跳下一书签 (严格大于当前行，环绕)。状态栏报位次 `书签 i/N`。
     pub(crate) fn goto_next_bookmark(&mut self) {
+        // 视觉底预取 (SPEC-bottom-clamp D2): 合并分支内 `m` 借出后不能再读 self。
+        let max_top = self.max_top();
         // 合并工作区：按时间线位置序找下一个 (环绕), 位次报底栏。
         if let Some(m) = self.merge_active_mut() {
             let Some((pos, rank, total)) = m.next_bookmark_pos() else {
@@ -304,7 +328,16 @@ impl LogApp {
                 return;
             };
             m.selected = pos;
-            m.top_row = crate::clamp_top(pos as f64, m.row_count());
+            m.top_row = crate::clamp_top(pos as f64, max_top);
+            // SPEC-live-tail-follow D2 修订② (review 五轴#2): 跳书签 = 意图类
+            // 导航 → 脱合并跟随。**次序**: refresh 必须在 set_status 之前 ——
+            // refresh_status 会重建 status, 放后面会冲掉「书签 i/N」后缀
+            // (家族①次序陷阱; 同文件 toggle_bookmark 处先例)。
+            let was_follow = m.follow;
+            m.follow = false;
+            if was_follow {
+                self.refresh_status();
+            }
             self.set_status(format!("书签 {rank}/{total}"));
             return;
         }

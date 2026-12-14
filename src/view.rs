@@ -21,6 +21,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use danqing::widget::{EventResult, MsgQueue, TextInput, Widget};
@@ -210,8 +211,9 @@ struct VScroll {
     thumb_h: f32,
     /// 拇指可移动的距离 (轨道高 − 拇指高)。0 = 拖不动 (内容刚好铺满)。
     span: f32,
-    /// `top_row` 的上界。**与 paint 同口径** (`count − 可见行数`), 不是 app 的
-    /// `clamp_top` 那个 `count − 1` —— 只有取 paint 的口径, 逆运算才对得上。
+    /// `top_row` 的上界。**与 app `max_top()` 同口径** (`count − 可见行数`) ——
+    /// SPEC-bottom-clamp D2 起两界同值, 逆运算处处对得上 (早期 app 侧是
+    /// `count−1`, 那段时期才需要「取 paint 口径」的特别说明)。
     max_top: f64,
 }
 
@@ -248,9 +250,11 @@ fn v_scroll(area: Rect, rows_top: f32, list_h: f32, count: u64, top_row: f64) ->
 impl VScroll {
     /// 拇指顶 y → `top_row` —— paint 里那两行的**逆运算**。拖拽只走这一支。
     ///
-    /// 往返一致 (验收 ①) 在 `top_row ∈ [0, max_top]` 内成立; 超出 (如 `GotoEnd`
-    /// 给的 `count − 1`) 会被 paint 夹到拇指底, 逆运算回来得到 `max_top` ——
-    /// 两者都是「在底部」, 但数值不等, 故不变量只在区间内谈。
+    /// 往返一致 (验收 ①) 在 `top_row ∈ [0, max_top]` 内成立; 超出 (如探针反馈
+    /// 滞后一帧、窗口变大后 tick 钳制前的瞬时 top) 会被 paint 夹到拇指底, 逆
+    /// 运算回来得到 `max_top` —— 两者都是「在底部」但数值不等, 不变量只在区间
+    /// 内谈。(早期举例是 `GotoEnd` 的 `count−1`; bottom-clamp D2 后它落
+    /// `max_top`, 不再越界。)
     fn top_row_at(&self, thumb_top: f32) -> f64 {
         if self.span <= 0.0 {
             return 0.0;
@@ -798,6 +802,9 @@ fn measure_row_geom(
 
 /// 行锚定虚拟列表 (整窗唯一组件, 含搜索栏/过滤栏/表头/底栏状态行与滚动条)。
 pub(crate) struct LogView {
+    /// 视口行数探针 (SPEC-bottom-clamp D1): paint 每帧写入可见行数; 生产由 app
+    /// 持有并经 [`Self::with_viewport`] 注入 (共享), 独立构造 (测试) 自建一次性。
+    viewport: Arc<AtomicU32>,
     file: Option<Arc<LogFile>>,
     /// 是否已打开真实文件 (false = 无参启动空态, 画欢迎提示)。
     has_file: bool,
@@ -981,8 +988,18 @@ impl MergeSel {
 }
 
 impl LogView {
+    /// 独立构造 (**仅测试**): 自建一次性视口探针 (初值 1 = 旧口径, 见 D1);
+    /// 生产建树走 [`Self::with_viewport`] 注入 app 的共享探针。
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_viewport(Arc::new(AtomicU32::new(1)))
+    }
+
+    /// 共享视口探针注入 (SPEC-bottom-clamp D1): paint 每帧写入可见行数,
+    /// app `max_top()` 据此计算视觉底。零框架改动 —— 全在 UI 线程, Relaxed 足够。
+    pub(crate) fn with_viewport(viewport: Arc<AtomicU32>) -> Self {
         Self {
+            viewport,
             file: None,
             has_file: false,
             loading_label: None,
@@ -1901,6 +1918,13 @@ impl Widget for LogView {
         // 可见行窗口: 唯一有渲染成本的部分, 与文件大小无关
         let rows_top = area.origin.y + chrome_top;
         let rows_bottom = rows_top + list_h;
+        // SPEC-bottom-clamp D1: 每帧上报可见行数 (**毫行定点 ×1000** —— 与滚动条
+        // 几何 `list_h / ROW_HEIGHT` 同式含小数半行, 保证「拖到条底 = 内容贴底」
+        // 两界同值)。放行循环与空态分支**之前** —— 空态/加载态同样如实上报。
+        self.viewport.store(
+            (((list_h / ROW_HEIGHT) * 1000.0).round() as u32).max(1000),
+            Ordering::Relaxed,
+        );
         // 选区 (T3): 命中几何随可见窗口逐帧重建; 行选中视觉不再因选区存在而让位
         // (T6, 2026-09-14 实机 M0 P10: 原先 `has_text_sel` 压制选中行底与 accent 竖条)
         self.row_geom.borrow_mut().clear();
@@ -4433,6 +4457,150 @@ mod tests {
         let info = glyph_count(&mut v);
         let n = info_text.chars().filter(|c| !c.is_whitespace()).count();
         assert_eq!(info, base + n, "Info 留底栏: 字形增量须恰为文案字形数");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// T0 探针 (SPEC-live-tail-follow): 短文件落底形态**记录锁** —— 10 行文件、
+    /// `top = count−1` 时真画一遍, 记录「末行独占第一行槽、下方留白」的既有形态
+    /// (滚动几何两界模型的产物: `first = top_row.floor()` 不做贴底钳制, 见
+    /// `paint` 行绘制起点; spec 实现记)。**只记录不动手** —— plan R1 触发器:
+    /// 触发器已兑现 (SPEC-bottom-clamp D2): **形态保留** —— paint 不夹 first
+    /// (D5 不动), 钳在源 (app 不再产生 `count−1` 的落底 top); 本锁转 view 层表征。
+    /// A/B: 把 `top = 9.0` 改 0.0 跑第二支必红 (对照段同款断言), 形态确非空转。
+    #[test]
+    fn short_file_lands_with_tail_row_at_top_slot_recording_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-probe-topslot-{}.log",
+            std::process::id()
+        ));
+        let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        /// 列表区内「有字形的行槽」集合 (槽 = (y − rows_top) ÷ ROW_HEIGHT 取整)。
+        /// 行号栏与行文本同槽, 一并计入; 状态栏/表头在列表区外, 天然排除。
+        fn glyph_slots(path: &std::path::Path, top: f64) -> std::collections::BTreeSet<u64> {
+            let mut v = LogView::new();
+            v.file = Some(Arc::new(LogFile::open(path).unwrap()));
+            v.has_file = true;
+            v.focused = true;
+            v.top_row = top;
+            let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+            let (rows_top, list_h) = list_geom(&v, area);
+            let mut texts = TextBatch::new();
+            let mut rects = RectBatch::new();
+            v.paint(area, &mut rects, &mut texts);
+            let mut slots = std::collections::BTreeSet::new();
+            for (a, b, c) in texts.glyph_clips() {
+                let y = a[1].min(b[1]).min(c[1]);
+                if y >= rows_top && y < rows_top + list_h {
+                    slots.insert(((y - rows_top) / ROW_HEIGHT).floor() as u64);
+                }
+            }
+            slots
+        }
+
+        // 对照: top=0 十行全画满十个槽 —— 证明槽位统计真在数行, 不是恒空集。
+        let at_zero = glyph_slots(&path, 0.0);
+        assert_eq!(
+            at_zero,
+            (0..10).collect::<std::collections::BTreeSet<_>>(),
+            "对照: top=0 须十行占满槽 0..9"
+        );
+        // 记录: 落底 (top=count−1) = 末行独占第一槽, 下方 9 槽全空。
+        let at_end = glyph_slots(&path, 9.0);
+        assert_eq!(
+            at_end,
+            [0u64]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "记录形态: 落底 = 末行顶到第一行槽 + 下方留白 (既有滚动模型, 非本批引入)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// SPEC-bottom-clamp D1: paint 每帧把可见行数写入探针 (真画一遍) —— 探针值
+    /// 必须等于 `list_geom` 推导的**毫行定点** `round(list_h/ROW_HEIGHT ×1000)`,
+    /// 且与滚动条几何底同式 (两界合并: 拖到条底 = 内容贴底, 无半行留白)。
+    /// A/B: 摘 paint 的 store → 探针恒 1 (初值未写) → 精确红。
+    #[test]
+    fn paint_reports_visible_rows_to_probe() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-probe-visible-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"line 0\n").unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(Arc::clone(&probe));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let expected = (((list_h / ROW_HEIGHT) * 1000.0).round() as u32).max(1000);
+        assert!(expected > 1000, "夹具视口须容纳多行 (前置): {expected}");
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert_eq!(
+            probe.load(Ordering::Relaxed),
+            expected,
+            "探针值 = 可见行数毫行定点 (与行绘制同源, 真画一遍)"
+        );
+        // 两界合并: 滚动条几何底 == app 口径 `count − 探针/1000` (半行以内)。
+        let sb = super::v_scroll(area, rows_top, list_h, 100, 0.0).unwrap();
+        let bar_bottom = sb.top_row_at(sb.track_top + sb.span);
+        let app_like_max = 100.0 - f64::from(expected) / 1000.0;
+        assert!(
+            (bar_bottom - app_like_max).abs() < 1e-3,
+            "两界合并: 条底 {bar_bottom} vs app 口径 {app_like_max}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// review 并补锁 (五轴#8/红队#9): spec 判据 1 的**真画一遍**腿 —— 跟随态
+    /// `top = count − 可见行` 时, 列表区被内容填满: 槽 0 起连续画到文件末行、
+    /// 无内部空槽、槽数 ≥ 可见行下取整 (视口无下方留白)。
+    #[test]
+    fn follow_pins_fill_viewport_with_glyphs() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-probe-fill-{}.log", std::process::id()));
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(Arc::clone(&probe));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        v.focused = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        // 先画一帧写探针, 再按 app 口径钉底复画 (跟随时 top = count − visible)。
+        let mut t = TextBatch::new();
+        let mut r = RectBatch::new();
+        v.paint(area, &mut r, &mut t);
+        let visible = f64::from(probe.load(Ordering::Relaxed)) / 1000.0;
+        v.top_row = (100.0 - visible).max(0.0);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let mut slots = std::collections::BTreeSet::new();
+        for (a, b, c) in texts.glyph_clips() {
+            let y = a[1].min(b[1]).min(c[1]);
+            if y >= rows_top && y < rows_top + list_h {
+                slots.insert(((y - rows_top) / ROW_HEIGHT).floor() as u64);
+            }
+        }
+        assert_eq!(*slots.first().unwrap(), 0, "首槽有字 (视口顶即内容)");
+        let expected_rows = 100 - v.top_row.floor() as u64;
+        assert_eq!(
+            slots.len() as u64,
+            expected_rows,
+            "槽 0 起连续无空槽画到末行"
+        );
+        assert!(
+            slots.len() as f32 >= list_h / ROW_HEIGHT - 1.0,
+            "填满视口: 槽数 {} vs 可见 {:.2} 行",
+            slots.len(),
+            list_h / ROW_HEIGHT
+        );
         std::fs::remove_file(&path).ok();
     }
 
