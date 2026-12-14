@@ -646,6 +646,9 @@ pub(crate) enum Msg {
     PickerSubmit(String),
     /// Ctrl+O / 拖拽文件：打开新文件。
     OpenFile(PathBuf),
+    /// 「打开文件…」空态动作钮 (SPEC-ui-empty-state N1): 镜像 Ctrl+O 同路 ——
+    /// 对话框在臂内开 (`PickMergeSource` 模式), 出口仍是 `OpenFile`。
+    PickLogFile,
     /// 底栏「合并…」/ `Ctrl+M` (SPEC-v1x-merge-timeline D6): **门控点位 = 入口**
     /// (免费态弹升级对话框) → 开合并源管理弹层 (弹层族第七员)。
     OpenMergeMenu,
@@ -1621,6 +1624,14 @@ impl App for LogApp {
             Msg::ExportEntryClicked => self.export_entry_clicked(),
             Msg::ExportFormatChosen(pick) => self.begin_export(pick),
             Msg::CloseExportMenu => self.export_menu_open = false,
+            Msg::PickLogFile => {
+                // 「打开文件…」(N1): 对话框在臂内开 (家法: 测试不触真实桌面 ——
+                // 锁走 `OpenFile(PathBuf)` 直注); 出口与 Ctrl+O 键路同一收口。
+                if let Some(p) = rfd::FileDialog::new().set_title("选择日志文件").pick_file()
+                {
+                    self.update(Msg::OpenFile(p));
+                }
+            }
             Msg::OpenFile(path) => {
                 self.reload_file(path);
             }

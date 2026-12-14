@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use danqing::widget::{EventResult, MsgQueue, TextInput, Widget};
+use danqing::widget::{
+    Button, EmptyState, EventResult, IconKind, MsgQueue, Text, TextInput, Widget,
+};
 use danqing::{
     Color, Constraints, CursorIcon, Edges, Event, Key, LightTheme, MouseButton, NamedKey, Point,
     Rect, RectBatch, Size, TextBatch, Theme,
@@ -806,6 +808,49 @@ fn measure_row_geom(
 }
 
 /// 行锚定虚拟列表 (整窗唯一组件, 含搜索栏/过滤栏/表头/底栏状态行与滚动条)。
+/// N1 启动空态 (SPEC-ui-empty-state A1): 图标 + 标题 + 说明 + 动作钮
+/// 「打开文件…」——镜像 Ctrl+O 同路 (`Msg::PickLogFile` → 对话框 → `Msg::OpenFile`,
+/// `PickMergeSource` 对话框模式)。文案静态 (EmptyState 组件限制)。
+fn welcome_empty_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "丹青日志 LogLens")
+        .icon(IconKind::File)
+        .description("按 Ctrl+O 打开日志文件")
+        .action(
+            Button::themed(
+                &LightTheme,
+                Text::new("打开文件…".to_string())
+                    .font_size(FONT_SIZE)
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            )
+            .icon(IconKind::Folder)
+            .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+            .on_click(|| Msg::PickLogFile),
+        )
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// N2 无匹配结果 (A2): 过滤 0 命中。动作钮「清除筛选」= 既有 `Msg::ClearFilter`
+/// (histogram「清除筛选」同路)。
+fn no_match_empty_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "无匹配结果")
+        .icon(IconKind::Filter)
+        .description("试试放宽过滤条件, 或清除筛选")
+        .action(
+            Button::themed(
+                &LightTheme,
+                Text::new("清除筛选".to_string())
+                    .font_size(FONT_SIZE)
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            )
+            .icon(IconKind::Close)
+            .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+            .on_click(|| Msg::ClearFilter),
+        )
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
 pub(crate) struct LogView {
     /// 视口行数探针 (SPEC-bottom-clamp D1): paint 每帧写入可见行数; 生产由 app
     /// 持有并经 [`Self::with_viewport`] 注入 (共享), 独立构造 (测试) 自建一次性。
@@ -815,6 +860,11 @@ pub(crate) struct LogView {
     has_file: bool,
     /// Loading 占位文案 (async-open: 无旧文件 + job 在途; 空态分支改画打开进度)。
     loading_label: Option<(String, String)>,
+    /// 空态件 (SPEC-ui-empty-state N1/N2): 欢迎 / 无匹配结果。sync/layout 转发,
+    /// paint/event 按态走; `empty_area` = 列表区矩形 (paint 写, event 命中同源)。
+    welcome: EmptyState,
+    no_match: EmptyState,
+    empty_area: std::cell::Cell<Rect>,
     top_row: f64,
     /// 选中的显示行。
     selected: u64,
@@ -1008,6 +1058,9 @@ impl LogView {
             file: None,
             has_file: false,
             loading_label: None,
+            welcome: welcome_empty_state(),
+            no_match: no_match_empty_state(),
+            empty_area: std::cell::Cell::new(Rect::default()),
             top_row: 0.0,
             selected: 0,
             focused: false,
@@ -1639,6 +1692,9 @@ impl Widget for LogView {
         self.file = Some(Arc::clone(&app.file));
         self.has_file = app.has_file;
         self.loading_label = app.loading_label.clone();
+        // 空态件每帧同步 (bind_theme 颜色流 + 动作钮态)
+        self.welcome.sync(state);
+        self.no_match.sync(state);
         self.top_row = app.cur_top();
         self.selected = app.cur_selected();
         self.status = app.status.clone();
@@ -1737,7 +1793,12 @@ impl Widget for LogView {
         }
     }
 
-    fn layout(&mut self, constraints: Constraints, _texts: &mut TextBatch) -> Size {
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        // 空态件布局缓存 (内容自然尺寸; 双轴居中由 paint 传入列表区完成)
+        self.welcome
+            .layout(Constraints::loose(constraints.max()), texts);
+        self.no_match
+            .layout(Constraints::loose(constraints.max()), texts);
         constraints.max()
     }
 
@@ -1933,30 +1994,37 @@ impl Widget for LogView {
         // 选区 (T3): 命中几何随可见窗口逐帧重建; 行选中视觉不再因选区存在而让位
         // (T6, 2026-09-14 实机 M0 P10: 原先 `has_text_sel` 压制选中行底与 accent 竖条)
         self.row_geom.borrow_mut().clear();
-        // 空态欢迎 (无参启动): 列表区居中两行提示; 行循环 count=0 本就不画
+        // 空态 (SPEC-ui-empty-state N1/N2): 无参启动出 EmptyState 欢迎 (动作钮
+        // 「打开文件…」镜像 Ctrl+O 同路); 过滤 0 命中出「无匹配结果」。行循环
+        // count=0 本就不画。loading 变体 (文件名 + 进度行) 留自绘两行 —— 动态串
+        // 不合 EmptyState 静态文案限制 (组件无 bind_title), 且它是打开管道的
+        // 阶段感知加载态本体 (interaction-states B3 既定), 不换组件。
+        let empty_area = Rect::from_xywh(area.origin.x, rows_top, area.size.width, list_h);
+        self.empty_area.set(empty_area);
         if !self.has_file {
-            let mid_y = rows_top + list_h / 2.0;
-            // Loading (async-open): 文件名 + 进度行; 否则欢迎语
-            let (title, hint) = match &self.loading_label {
-                Some((name, progress)) => (name.as_str(), progress.as_str()),
-                None => ("丹青日志 LogLens", "按 Ctrl+O 打开日志文件"),
-            };
-            let title_w = texts.measure(title, 16);
-            texts.push_text(
-                title,
-                area.origin.x + (area.size.width - title_w) / 2.0,
-                mid_y - 12.0,
-                16,
-                th.text_primary(),
-            );
-            let hint_w = texts.measure(hint, FONT_SIZE);
-            texts.push_text(
-                hint,
-                area.origin.x + (area.size.width - hint_w) / 2.0,
-                mid_y + 12.0,
-                FONT_SIZE,
-                th.text_secondary(),
-            );
+            if let Some((name, progress)) = &self.loading_label {
+                let mid_y = rows_top + list_h / 2.0;
+                let title_w = texts.measure(name, 16);
+                texts.push_text(
+                    name,
+                    area.origin.x + (area.size.width - title_w) / 2.0,
+                    mid_y - 12.0,
+                    16,
+                    th.text_primary(),
+                );
+                let hint_w = texts.measure(progress, FONT_SIZE);
+                texts.push_text(
+                    progress,
+                    area.origin.x + (area.size.width - hint_w) / 2.0,
+                    mid_y + 12.0,
+                    FONT_SIZE,
+                    th.text_secondary(),
+                );
+            } else {
+                self.welcome.paint(empty_area, rects, texts);
+            }
+        } else if self.filtered.is_some() && count == 0 {
+            self.no_match.paint(empty_area, rects, texts);
         }
         // merge-timeline 腿一 T3: 合并三栏表头 (时间|源|消息) —— 必须在行裁剪区
         // **外** (裁剪只护行区; 表头画进裁剪区会被整片裁掉 = 永远看不见)。
@@ -2696,6 +2764,22 @@ impl Widget for LogView {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        // 空态动作钮转发 (SPEC-ui-empty-state N1/N2): 命中几何 = paint 缓存的
+        // 列表区 (hit 同源), 只在对应空态活动时转发 (其余事件照常落行区逻辑)。
+        let welcome_active = !self.has_file && self.loading_label.is_none();
+        let no_match_active = self.has_file && self.filtered.is_some() && self.display_count() == 0;
+        let active_empty = if welcome_active {
+            Some(&mut self.welcome)
+        } else if no_match_active {
+            Some(&mut self.no_match)
+        } else {
+            None
+        };
+        if let Some(es) = active_empty
+            && es.event(event, self.empty_area.get(), msgs) == EventResult::Consumed
+        {
+            return EventResult::Consumed;
+        }
         let chrome_top = self.chrome_top();
         let list_h = (area.size.height - chrome_top - STATUS_HEIGHT).max(0.0);
         match event {
@@ -4572,6 +4656,201 @@ mod tests {
             "两界合并: 条底 {bar_bottom} vs app 口径 {app_like_max}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// 找出指定色且满足谓词的实例矩形 —— 色比对公式**单点** (原三份同形收口):
+    /// instance_colors 是 linear 口径 (toast `paints_color` 先例), Color 比对前
+    /// 先过 `srgb_to_linear`, 否则比的是两个色彩空间。
+    fn find_color_rect(rects: &RectBatch, c: Color, pred: impl Fn(&Rect) -> bool) -> Option<Rect> {
+        let want = [
+            danqing::srgb_to_linear(c.r),
+            danqing::srgb_to_linear(c.g),
+            danqing::srgb_to_linear(c.b),
+            c.a,
+        ];
+        rects
+            .instance_rects()
+            .iter()
+            .zip(rects.instance_colors().iter())
+            .find(|(r, got)| {
+                pred(r)
+                    && got
+                        .iter()
+                        .zip(want.iter())
+                        .all(|(x, y)| (x - y).abs() < 1e-3)
+            })
+            .map(|(r, _)| *r)
+    }
+
+    fn paints_color_at(rects: &RectBatch, c: Color, pred: impl Fn(&Rect) -> bool) -> bool {
+        find_color_rect(rects, c, pred).is_some()
+    }
+
+    /// 空态接线锁 (SPEC-ui-empty-state N1): 无参启动出 EmptyState 欢迎 ——
+    /// **动作钮 accent 底**是组件独有签名 (旧自绘两行零矩形, A/B 换回自绘即红)。
+    #[test]
+    fn welcome_empty_state_replaces_hand_drawn_lines() {
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(probe);
+        let app = crate::LogApp::new_empty();
+        v.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let mut texts = TextBatch::new();
+        // EmptyState 几何缓存在自身 layout —— 真画前必先 layout (框架每帧
+        // sync→layout→paint 本就如此, 直调 paint 的测试要补齐这步)。
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let in_list = |r: &Rect| r.origin.y >= rows_top && r.origin.y < rows_top + list_h;
+        assert!(
+            paints_color_at(&rects, app.theme.theme().accent(), in_list),
+            "欢迎空态的动作钮 accent 底必须画出 (EmptyState 接线签名; 旧自绘两行零矩形)"
+        );
+        assert!(
+            texts.glyph_clips().count() >= 8,
+            "标题/说明/钮文字形须真画出 (直方图消失教训: 没画过的组件测试看不见)"
+        );
+    }
+
+    /// 空态条件锁 (N2): 过滤 0 命中出「无匹配结果」, 有命中/无过滤不出。
+    /// A/B: 摘 `filtered.is_some() && count == 0` 判据即红。
+    #[test]
+    fn no_match_empty_state_only_when_result_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-empty-nomatch-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"line 0\nline 1\n").unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(probe);
+        let mut app = crate::LogApp::new_empty();
+        app.file = Arc::new(LogFile::open(&path).unwrap());
+        app.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let in_list = {
+            let (rows_top, list_h) = list_geom(&v, area);
+            move |r: &Rect| r.origin.y >= rows_top && r.origin.y < rows_top + list_h
+        };
+        let accent = app.theme.theme().accent();
+
+        // 过滤空命中 → 空态出
+        app.filtered = Some(Arc::new(vec![]));
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            paints_color_at(&rects, accent, in_list),
+            "过滤 0 命中须出「无匹配结果」空态 (动作钮 accent 底为签名)"
+        );
+
+        // 有命中 → 空态不出
+        app.filtered = Some(Arc::new(vec![0, 1]));
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            !paints_color_at(&rects, accent, in_list),
+            "有命中不该出空态"
+        );
+
+        // 无过滤 (全量) → 空态不出
+        app.filtered = None;
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            !paints_color_at(&rects, accent, in_list),
+            "无过滤不该出空态"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 动作钮镜像锁 (Q1): N1 钮 → `Msg::PickLogFile` (镜像 Ctrl+O 同路;
+    /// 对话框在臂内开, 测试不触真实桌面), N2 钮 → 既有 `Msg::ClearFilter`
+    /// (histogram「清除筛选」同路, 零新能力)。A/B: 摘任一动作即红。
+    #[test]
+    fn empty_state_actions_emit_existing_msgs() {
+        let app = crate::LogApp::new_empty();
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+
+        let mut welcome = welcome_empty_state();
+        welcome.sync(&app);
+        let mut texts = TextBatch::new();
+        let sz = welcome.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        welcome.paint(Rect::new(Point::ZERO, sz), &mut rects, &mut texts);
+        let accent = app.theme.theme().accent();
+        let btn = find_color_rect(&rects, accent, |r| r.size.width > 1.0).unwrap_or_else(|| {
+            panic!(
+                "欢迎空态动作钮须画出 accent 底 (前置); 探针 rects={:?}",
+                rects.instance_rects()
+            )
+        });
+        let mut msgs = MsgQueue::new();
+        // 框架 Button = 「按下并原地抬起」触发 (button.rs 契约): 压下 + 抬起两投。
+        let press = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        let release = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        welcome.event(&press, area, &mut msgs);
+        welcome.event(&release, area, &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::PickLogFile))),
+            "「打开文件…」须产出 Msg::PickLogFile (Ctrl+O 同路镜像)"
+        );
+
+        let mut no_match = no_match_empty_state();
+        no_match.sync(&app);
+        let mut texts = TextBatch::new();
+        let sz = no_match.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        no_match.paint(Rect::new(Point::ZERO, sz), &mut rects, &mut texts);
+        let btn = find_color_rect(&rects, accent, |r| r.size.width > 1.0)
+            .expect("无匹配空态动作钮须画出 accent 底 (前置)");
+        let mut msgs = MsgQueue::new();
+        let press = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        let release = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        no_match.event(&press, area, &mut msgs);
+        no_match.event(&release, area, &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ClearFilter))),
+            "「清除筛选」须产出既有 Msg::ClearFilter (零新能力)"
+        );
     }
 
     /// review 并补锁 (五轴#8/红队#9): spec 判据 1 的**真画一遍**腿 —— 跟随态

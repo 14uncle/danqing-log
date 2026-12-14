@@ -12,8 +12,8 @@ use std::any::Any;
 
 use danqing::event::MouseButton;
 use danqing::widget::{
-    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EventResult, IconKind, MsgQueue,
-    Node, Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
+    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EmptyState, EventResult, IconKind,
+    MsgQueue, Node, Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
 };
 use danqing::{
     AnimationCtx, Color, Constraints, Edges, Event, ImageBatch, Key, LightTheme, NamedKey, Point,
@@ -34,6 +34,11 @@ const CARD_PAD_X: f32 = 24.0;
 /// 挤出小窗 —— 框架不裁剪, 溢出画到卡外就点不中了; 超出折叠进「还有 N 列」
 /// 尾行, 顺带让尾行实机可达)。
 const POPOVER_ROWS_MAX: usize = 12;
+
+/// 空态槽高 (SPEC-ui-empty-state N3/N5): `EmptyState` 内容自然高 ≈ 108
+/// (icon 48 + 间距 20 + 两行文本 40, 全走 token) + 呼吸 = 140。二显一壳的
+/// 空态侧按此收口 (填充语义见 `SwapWhen` 结构注), 内容在槽内居中。
+const EMPTY_SLOT_H: f32 = 140.0;
 
 /// 内容区宽度 = 卡片宽 - 左右内边距。
 ///
@@ -144,6 +149,116 @@ impl Widget for SoftShadow {
     fn children_mut(&mut self) -> &mut [Node] {
         std::slice::from_mut(&mut self.child)
     }
+}
+
+/// 条件显形壳 (SPEC-ui-empty-state Q2): 同一列位按态二显一 —— pred 真显 `a`,
+/// 否则显 `b`。框架无通用 `bind_visible` (Scrollable 同名物是滚动语义); 若只
+/// 挂单件留隐位, Column/Flow 的 gap 无条件计 (`layout::distribute` 按子件数
+/// 平摊), 隐件会留 16px 幽灵缝 —— 二显一从结构上免掉。委托面照 `Center`
+/// 先例; `children()` 只出活动侧 (防隐藏侧进焦点遍历/命中)。
+///
+/// `b_slot_h` = b 侧**定高槽位**: `EmptyState::layout` 是填充语义 (返回约束
+/// 上限, 内容 paint 期居中 —— 2026-12-15 实机缺陷根因), 原样交给 Column 会把
+/// 整列撑满、兄弟件全被推出卡外; 定高槽位把它收进内容自然高 + 呼吸。
+struct SwapWhen {
+    show_a: bool,
+    a: Node,
+    b: Node,
+    when: Box<dyn Fn(&LogApp) -> bool>,
+    b_slot_h: f32,
+}
+
+impl SwapWhen {
+    fn new(
+        when: impl Fn(&LogApp) -> bool + 'static,
+        a: impl Widget + 'static,
+        b: impl Widget + 'static,
+        b_slot_h: f32,
+    ) -> Self {
+        Self {
+            show_a: true,
+            a: Box::new(a),
+            b: Box::new(b),
+            when: Box::new(when),
+            b_slot_h,
+        }
+    }
+
+    fn active(&self) -> &Node {
+        if self.show_a { &self.a } else { &self.b }
+    }
+
+    fn active_mut(&mut self) -> &mut Node {
+        if self.show_a {
+            &mut self.a
+        } else {
+            &mut self.b
+        }
+    }
+}
+
+impl Widget for SwapWhen {
+    fn sync(&mut self, state: &dyn std::any::Any) {
+        if let Some(app) = state.downcast_ref::<LogApp>() {
+            self.show_a = (self.when)(app);
+        }
+        self.a.sync(state);
+        self.b.sync(state);
+    }
+
+    fn animate(&mut self, ctx: &AnimationCtx) {
+        self.a.animate(ctx);
+        self.b.animate(ctx);
+    }
+
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        if self.show_a {
+            self.a.layout(constraints, texts)
+        } else {
+            // 定高槽位 (见结构注): 空态侧按 b_slot_h 收口, 不拿约束上限
+            let slot = Size::new(constraints.max_width, self.b_slot_h);
+            self.b.layout(Constraints::loose(slot), texts);
+            constraints.constrain(slot)
+        }
+    }
+
+    fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.active().paint(area, rects, texts);
+    }
+
+    fn paint_image(&self, area: Rect, images: &mut ImageBatch) {
+        self.active().paint_image(area, images);
+    }
+
+    fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.active_mut().event(event, area, msgs)
+    }
+
+    fn children(&self) -> &[Node] {
+        std::slice::from_ref(self.active())
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        std::slice::from_mut(self.active_mut())
+    }
+}
+
+/// N3 空态 (SPEC-ui-empty-state A3): 会话卡零会话。图标 `Save` (贴说明里
+/// 「命名保存」的动作 —— 原 `List` 画出来是台账打勾形, 2026-12-15 用户裁换);
+/// 文案静态 (EmptyState 无 bind_title, 组件限制)。
+fn empty_sessions_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "暂无会话")
+        .icon(IconKind::Save)
+        .description("调好过滤 / 搜索 / 摆列后, 可在下方命名保存")
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// N5 空态 (A5): 合并源卡未加源。图标 `Plus` (指路「加源…」同义)。
+fn empty_merge_sources_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "尚未添加源")
+        .icon(IconKind::Plus)
+        .description("点「加源…」把日志文件加进合并")
+        .bind_theme(|app: &LogApp| app.theme.theme())
 }
 
 /// 弹层浮卡壳 (bg **取值**传入 —— 传 `&T` 会被不透明返回类型捕获生命周期):
@@ -963,7 +1078,13 @@ fn sessions_card(bg: Color) -> impl Widget {
         bg,
         card_column()
             .child(card_title("工作台会话"))
-            .child(session_rows())
+            // N3 空态二显一 (SPEC-ui-empty-state): 零会话出 EmptyState, 有行出行集
+            .child(SwapWhen::new(
+                |app: &LogApp| !app.sessions.is_empty(),
+                session_rows(),
+                empty_sessions_state(),
+                EMPTY_SLOT_H,
+            ))
             .child(session_name_input())
             .child(format_btn(
                 Some(IconKind::Trash),
@@ -1146,7 +1267,13 @@ fn merge_menu_card(bg: Color) -> impl Widget {
         bg,
         card_column()
             .child(card_title("合并源"))
-            .child(merge_source_rows())
+            // N5 空态二显一: 未加源出 EmptyState (指路「加源…」), 有源出行集
+            .child(SwapWhen::new(
+                |app: &LogApp| app.merge.as_ref().is_some_and(|m| !m.sources.is_empty()),
+                merge_source_rows(),
+                empty_merge_sources_state(),
+                EMPTY_SLOT_H,
+            ))
             .child(
                 Text::bind(merge_union_hint)
                     .font_size(BODY_SIZE)
@@ -2515,6 +2642,99 @@ mod tests {
                 .height,
             1.0 * crate::pick_list::ROW_H,
             "行数跟随本路径会话"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    /// 空态接线锁 (SPEC-ui-empty-state N3/N5): `SwapWhen` 谓词与行集互补 ——
+    /// 零会话显空态侧 / 有会话显行集侧 / 未加源显空态侧 (合并「有源」侧的谓词
+    /// 是 `merge_source_rows` 空集判据的逐字镜像, 由 is_some_and 单行承担)。
+    /// 外加空态真画一遍 (直方图消失教训: 没画过的组件测试看不见)。
+    /// A/B: 摘/翻任一谓词即红。
+    #[test]
+    fn popover_empty_states_show_on_empty_lists() {
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-empty-{}.toml",
+            std::process::id()
+        ));
+        let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+
+        let mut swap = SwapWhen::new(
+            |a: &LogApp| !a.sessions.is_empty(),
+            session_rows(),
+            empty_sessions_state(),
+            EMPTY_SLOT_H,
+        );
+        swap.sync(&app);
+        assert!(!swap.show_a, "零会话应显空态侧");
+        app.sessions.push(danqing_log::columns::SessionEntry {
+            path: "p".into(),
+            name: "x".into(),
+            filter: String::new(),
+            search: String::new(),
+            config: danqing_log::columns::ColumnConfig::default(),
+            expands: Vec::new(),
+            merge: None,
+            updated: 1,
+        });
+        swap.sync(&app);
+        assert!(swap.show_a, "有会话应显行集侧");
+
+        let mut mswap = SwapWhen::new(
+            |a: &LogApp| a.merge.as_ref().is_some_and(|m| !m.sources.is_empty()),
+            merge_source_rows(),
+            empty_merge_sources_state(),
+            EMPTY_SLOT_H,
+        );
+        mswap.sync(&app);
+        assert!(!mswap.show_a, "未加源应显空态侧");
+
+        // 空态真画一遍 (标题/说明字形须产出)
+        let mut es = empty_sessions_state();
+        es.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = es.layout(Constraints::loose(Size::new(400.0, 400.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        es.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts.glyph_clips().count() >= 8,
+            "「暂无会话」+ 说明须真画出字形"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    /// 空态槽位回归锁 (2026-12-15 实机缺陷, N3/N5): `EmptyState::layout` 是
+    /// **填充语义** (返回约束上限, 内容 paint 期居中) —— 空态侧不给定高槽位,
+    /// 卡会被撑成约束高, 名字框/删除钮/加源行/时间参数等兄弟件全被推出卡外
+    /// (实机截图: 两张卡只剩空态孤悬中央)。A/B: 摘槽位钳制即红。
+    #[test]
+    fn empty_state_slot_does_not_inflate_card() {
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-slot-{}.toml",
+            std::process::id()
+        ));
+        let app = LogApp::new_empty_at(Some(cfg.clone()));
+        let mut texts = TextBatch::new();
+
+        // 零会话 → 会话卡走空态侧: 卡高须仍按内容走 (含名字框/删除钮), 不撑满
+        let mut card = sessions_card(Color::rgb(0.1, 0.1, 0.1));
+        card.sync(&app);
+        let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 900.0)), &mut texts);
+        assert!(
+            size.height <= 450.0,
+            "零会话卡高 {} = 空态把列撑满, 兄弟件被推出卡外 (空态侧须定高槽位)",
+            size.height
+        );
+
+        // 未加源 → 合并卡走空态侧: 同判据 (约束上限 900 不许拿满)
+        let mut mcard = merge_menu_card(Color::rgb(0.1, 0.1, 0.1));
+        mcard.sync(&app);
+        let msize = mcard.layout(Constraints::loose(Size::new(CARD_WIDTH, 900.0)), &mut texts);
+        assert!(
+            msize.height <= 750.0,
+            "未加源合并卡高 {} = 空态把列撑满 (含时间参数/动作行在内应 ~550)",
+            msize.height
         );
         std::fs::remove_file(&cfg).ok();
     }
