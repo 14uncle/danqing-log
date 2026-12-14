@@ -80,6 +80,9 @@ pub(crate) struct RowList {
     text_secondary: Color,
     hover_bg: Color,
     accent: Color,
+    /// accent 底前景墨色 (`Theme::on_accent`, icon-adoption): 暗色亮 accent
+    /// 下白字不过 AA 时自动退页面底色, 与 format_btn 同源。
+    accent_ink: Color,
     /// hover 行 (纯视觉; 点击判定不读它)。
     hover: Cell<Option<usize>>,
     /// 按下锚点**载荷** (可点行才记): 抬起时命中行载荷**全等**才触发 ——
@@ -114,6 +117,7 @@ impl RowList {
             text_secondary: Color::rgb(0.4, 0.4, 0.42),
             hover_bg: Color::rgb(0.9, 0.9, 0.9),
             accent: Color::rgb(0.18, 0.35, 0.60),
+            accent_ink: Color::WHITE,
             hover: Cell::new(None),
             pressed: RefCell::new(None),
         }
@@ -200,6 +204,7 @@ impl Widget for RowList {
         self.text_secondary = t.text_secondary();
         self.hover_bg = t.surface_variant();
         self.accent = t.accent();
+        self.accent_ink = t.on_accent();
         self.checkbox_colors = CheckboxColors::from_theme(&t);
         self.checkbox_on_accent = CheckboxColors::on_accent(t.accent());
     }
@@ -221,9 +226,10 @@ impl Widget for RowList {
                 rects.push_rect(r, self.hover_bg, 4.0);
             }
             // 可点行一律 accent 文字 (评审 Optional: 与 format_btn 同级的可点暗示,
-            // 免得纯文本行被读成只读列表); 高亮行反白在 accent 底上 (主题无
-            // on-accent token, 白字即两主题下的既定呈现)。
-            let color = if is_hi { Color::WHITE } else { self.accent };
+            // 免得纯文本行被读成只读列表); 高亮行前景 = accent 底墨色 token
+            // (`on_accent`, icon-adoption 起): 白过 AA 用白, 暗色亮 accent 退
+            // 页面底色 —— 与 format_btn 同源, 不再硬编码白字。
+            let color = if is_hi { self.accent_ink } else { self.accent };
             // 行首色块 (with_swatch 装了才画): 10×10 圆角小块, 画块才右移文案
             // (x 偏移与色块同源 —— 两处各写一个 8.0 会漂)。
             let mut text_x = r.origin.x + ROW_PAD_X;
@@ -936,6 +942,71 @@ mod tests {
                 && r.size.width == Checkbox::BOX_SIZE),
             "未选行无整盒填充 (仅边框小件)"
         );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    /// icon-adoption 接线锁: 高亮行前景 = accent 底墨色 (`Theme::on_accent`),
+    /// 不再是硬编码白字 —— 暗色主题下拉一遍须无纯白 (A/B: paint 改回
+    /// `Color::WHITE` 即精确红), 且有文字色 = 暗色 on_accent。
+    #[test]
+    fn highlighted_row_ink_follows_theme_on_accent() {
+        let cfg = temp_cfg("accent-ink");
+        let theme = crate::config::AppTheme::Dark;
+        let ink = theme.theme().on_accent();
+        assert_ne!(
+            (ink.r, ink.g, ink.b),
+            (1.0, 1.0, 1.0),
+            "前提: 暗色亮 accent 下白不过 AA, on_accent 应为页面底色墨水"
+        );
+        let mut app = app_with(&["a", "b"]);
+        app.theme = theme;
+        let mut list = RowList::new(
+            16,
+            |app: &LogApp| {
+                app.schema
+                    .as_deref()
+                    .map(|s| {
+                        s.columns
+                            .iter()
+                            .map(|c| (c.name.clone(), c.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            |_app: &LogApp| Some("a".to_string()), // a 行高亮
+            |payload: &str| Msg::ToggleColumn(payload.to_string()),
+            |n| format!("… 还有 {n}"),
+        );
+        list.sync(&app);
+        let mut texts = TextBatch::new();
+        let _ = list.layout(Constraints::loose(Size::new(300.0, 10_000.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        list.paint(
+            Rect::from_xywh(0.0, 0.0, 300.0, 200.0),
+            &mut rects,
+            &mut texts,
+        );
+        let ink_lin = [
+            danqing::srgb_to_linear(ink.r),
+            danqing::srgb_to_linear(ink.g),
+            danqing::srgb_to_linear(ink.b),
+        ];
+        assert!(
+            texts.instance_colors().iter().any(|c| {
+                (c.r - ink_lin[0]).abs() < 1e-3
+                    && (c.g - ink_lin[1]).abs() < 1e-3
+                    && (c.b - ink_lin[2]).abs() < 1e-3
+            }),
+            "高亮行文字应为 on_accent 墨色"
+        );
+        let whites = texts
+            .instance_colors()
+            .iter()
+            .filter(|c| {
+                (c.r - 1.0).abs() < 1e-3 && (c.g - 1.0).abs() < 1e-3 && (c.b - 1.0).abs() < 1e-3
+            })
+            .count();
+        assert_eq!(whites, 0, "暗色列表里不应再有纯白文字");
         std::fs::remove_file(&cfg).ok();
     }
 

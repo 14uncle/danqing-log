@@ -75,6 +75,8 @@ pub(crate) struct AnalysisPanel {
     text_primary: Color,
     text_secondary: Color,
     accent: Color,
+    /// accent 底前景墨色 (`Theme::on_accent`, icon-adoption)。
+    accent_ink: Color,
 }
 
 impl AnalysisPanel {
@@ -93,6 +95,7 @@ impl AnalysisPanel {
             text_primary: Color::rgb(0.12, 0.12, 0.12),
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             accent: Color::rgb(0.18, 0.35, 0.60),
+            accent_ink: Color::WHITE,
         }
     }
 
@@ -216,6 +219,7 @@ impl Widget for AnalysisPanel {
         self.text_primary = t.text_primary();
         self.text_secondary = t.text_secondary();
         self.accent = t.accent();
+        self.accent_ink = t.on_accent();
         self.visible = app.histogram_visible;
         self.has_schema = app.has_file && app.schema.is_some();
         // 列名缓存: schema 指针变了才重建
@@ -302,7 +306,7 @@ impl Widget for AnalysisPanel {
                         );
                     }
                     let color = if hovered {
-                        Color::WHITE
+                        self.accent_ink
                     } else {
                         self.text_primary
                     };

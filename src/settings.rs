@@ -12,8 +12,8 @@ use std::any::Any;
 
 use danqing::event::MouseButton;
 use danqing::widget::{
-    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EventResult, MsgQueue, Overlay,
-    Padding, Row, Switch, Tabs, Text, TextInput, Widget,
+    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EventResult, IconKind, MsgQueue,
+    Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
 };
 use danqing::{
     Color, Constraints, Edges, Event, Key, LightTheme, NamedKey, Point, Rect, RectBatch, Size,
@@ -121,44 +121,55 @@ pub(crate) fn settings_overlay(theme: config::AppTheme) -> impl Widget {
 /// 「关于」页签里, 摆在页签外会与页签内容同屏重复 (用户指出)。
 fn settings_card(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    let content_w = content_width();
     card_shell(
         t.background(),
-        card_column().child(close_row()).child(
-            Tabs::new(&t)
-                // ⚠ 页签顺序的**唯一真身** —— `LogApp::settings_tab` 存的就是
-                // 这里的下标 (0 = 常规 / 1 = 快捷键 / 2 = 许可 / 3 = 关于)。
-                // main.rs 那两处注释一律指向本处, 别在那边再列一份序号:
-                // 2026-09-13 加「常规」时就因为两处各写了一份而漂过一次。
-                // 顺序理由: 常规在前 (设置卡首屏 = 设置), 关于居末 (产品线惯例);
-                // 许可 (SPEC-v1x-licensing D8) 在快捷键后、关于前。
-                // 别处要引用「许可」下标, 用同文件相邻的 [`LICENSE_TAB_INDEX`] 常量。
-                .tab("常规")
-                .tab("快捷键")
-                .tab("许可")
-                .tab("关于")
-                .child(panel_box(general_content()))
-                .child(panel_box(shortcuts_section(content_w)))
-                .child(panel_box(license_content(content_w)))
-                .child(panel_box(about_content(content_w)))
-                // 页签选择留在应用状态里: 重开卡片停在上次那页 (比每次弹回
-                // 第一页更省事), 且 Esc/点遮罩关闭不丢。
-                .bind(|app: &LogApp| app.settings_tab)
-                // 页签**颜色**必须每帧重取 —— `Tabs::new(&t)` 是构造值,
-                // 不挂这个绑定的话切主题时页签名会停在旧主题色
-                // (浅色启动切暗色 → 深灰字压暗底, 读不了)。
-                // 回归锁: `settings_card_tabs_follow_theme_switch`。
-                .bind_theme(|app: &LogApp| app.theme.theme())
-                // 更新角标挂「关于」页签 (腿 A): 生产现查 hint() (与提示行
-                // 同源); 测试经 update_hint_override 注入两态 (不碰全局 publish)。
-                .bind_tab_badge(ABOUT_TAB_INDEX, |app: &LogApp| {
-                    app.update_hint_override
-                        .get()
-                        .unwrap_or_else(|| crate::app_update::hint().is_some())
-                })
-                .on_change(Msg::SelectSettingsTab),
-        ),
+        card_column().child(close_row()).child(settings_tabs(&t)),
     )
+}
+
+/// 页签栏 (四页签 + 矢量图标)。
+///
+/// ⚠ 页签顺序的**唯一真身** —— `LogApp::settings_tab` 存的就是这里的下标
+/// (0 = 常规 / 1 = 快捷键 / 2 = 许可 / 3 = 关于)。main.rs 那两处注释一律指向
+/// 本处, 别在那边再列一份序号: 2026-09-13 加「常规」时就因为两处各写了一份
+/// 而漂过一次。顺序理由: 常规在前 (设置卡首屏 = 设置), 关于居末 (产品线惯例);
+/// 许可 (SPEC-v1x-licensing D8) 在快捷键后、关于前。别处要引用「许可」下标,
+/// 用同文件相邻的 [`LICENSE_TAB_INDEX`] 常量。
+///
+/// 图标 (icon-adoption): 颜色由框架跟随页签文字四态, 无需另绑; `.tab_icon`
+/// 附着最近一次 `.tab`。抽成函数 = 图标增宽后的布局守卫可测单点
+/// (`settings_tabs_with_icons_fit_content_width`)。
+fn settings_tabs(t: &config::LogTheme) -> Tabs {
+    let content_w = content_width();
+    Tabs::new(t)
+        .tab("常规")
+        .tab_icon(IconKind::Settings)
+        .tab("快捷键")
+        .tab_icon(IconKind::List)
+        .tab("许可")
+        .tab_icon(IconKind::Key)
+        .tab("关于")
+        .tab_icon(IconKind::Info)
+        .child(panel_box(general_content()))
+        .child(panel_box(shortcuts_section(content_w)))
+        .child(panel_box(license_content(content_w)))
+        .child(panel_box(about_content(content_w)))
+        // 页签选择留在应用状态里: 重开卡片停在上次那页 (比每次弹回
+        // 第一页更省事), 且 Esc/点遮罩关闭不丢。
+        .bind(|app: &LogApp| app.settings_tab)
+        // 页签**颜色**必须每帧重取 —— `Tabs::new(t)` 是构造值,
+        // 不挂这个绑定的话切主题时页签名会停在旧主题色
+        // (浅色启动切暗色 → 深灰字压暗底, 读不了)。
+        // 回归锁: `settings_card_tabs_follow_theme_switch`。
+        .bind_theme(|app: &LogApp| app.theme.theme())
+        // 更新角标挂「关于」页签 (腿 A): 生产现查 hint() (与提示行
+        // 同源); 测试经 update_hint_override 注入两态 (不碰全局 publish)。
+        .bind_tab_badge(ABOUT_TAB_INDEX, |app: &LogApp| {
+            app.update_hint_override
+                .get()
+                .unwrap_or_else(|| crate::app_update::hint().is_some())
+        })
+        .on_change(Msg::SelectSettingsTab)
 }
 
 /// 「许可」页签下标 —— 与 `.tab()` 链同文件相邻, 是唯一合法引用点 (T7 升级
@@ -305,14 +316,12 @@ fn key_input_box() -> impl Widget {
 /// 不会留残色。radius/padding 取自构造主题的间距 token —— 明暗两主题的
 /// 间距 token 相同, 只有颜色流动, 故构造期取哪个都无碍。
 fn license_buttons_row() -> impl Widget {
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
+    let label = accent_label;
     let mut row = Row::new().gap(8.0).cross_center().child(
         Button::themed(&LightTheme, label("激活"))
+            .icon(IconKind::Check)
             .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
             .on_click(|| Msg::ActivateLicenseClicked),
     );
     if show_purchase_button() {
@@ -329,9 +338,11 @@ fn license_buttons_row() -> impl Widget {
                     }
                 })
                 .font_size(BODY_SIZE)
-                .color(Color::WHITE),
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
             )
+            .icon(IconKind::Star)
             .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
             .on_click(|| Msg::PurchasePaidLayer),
         );
     }
@@ -366,14 +377,12 @@ fn license_feedback_text() -> impl Widget {
 /// 任一入口按钮 —— 故卡面无独立关闭钮。
 pub(crate) fn upgrade_overlay(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
+    let label = accent_label;
     let mut buttons = Row::new().gap(8.0).cross_center().child(
         Button::themed(&LightTheme, label("已有 key？去激活"))
+            .icon(IconKind::Key)
             .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
             .on_click(|| Msg::UpgradeGotoActivate),
     );
     if show_purchase_button() {
@@ -388,9 +397,11 @@ pub(crate) fn upgrade_overlay(theme: config::AppTheme) -> impl Widget {
                     }
                 })
                 .font_size(BODY_SIZE)
-                .color(Color::WHITE),
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
             )
+            .icon(IconKind::Star)
             .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
             .on_click(|| Msg::UpgradePurchase),
         );
     }
@@ -447,32 +458,51 @@ pub(crate) fn export_menu_overlay_jsonl(theme: config::AppTheme) -> impl Widget 
 
 /// 卡体 (壳见 [`card_shell`]): 标题 + 格式钮行。
 fn export_menu_card(bg: Color, jsonl: bool) -> impl Widget {
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
-    let mut rows = Column::new()
-        .gap(12.0)
-        .cross_center()
-        .child(format_btn(label("原始行"), || {
-            Msg::ExportFormatChosen(ExportPick::Raw)
-        }));
+    let label = accent_label;
+    let mut rows =
+        Column::new()
+            .gap(12.0)
+            .cross_center()
+            .child(format_btn(None, label("原始行"), || {
+                Msg::ExportFormatChosen(ExportPick::Raw)
+            }));
     if jsonl {
         rows = rows
-            .child(format_btn(label("JSON 美化"), || {
+            .child(format_btn(None, label("JSON 美化"), || {
                 Msg::ExportFormatChosen(ExportPick::Pretty)
             }))
-            .child(format_btn(label("CSV"), || {
+            .child(format_btn(None, label("CSV"), || {
                 Msg::ExportFormatChosen(ExportPick::Csv)
             }));
     }
     card_shell(bg, card_column().child(card_title("导出格式")).child(rows))
 }
 
-fn format_btn(label: Text, on_click: impl Fn() -> Msg + 'static) -> impl Widget {
-    Button::themed(&LightTheme, label)
+/// accent 底按钮标签: 正文号 + `on_accent` 墨色 (每帧绑定, 防构造期烘死)。
+///
+/// 暗色亮 accent 下白字不过 AA 时自动退页面底色墨水; 许可页 / 升级提示 /
+/// 导出格式三处同用 (icon-adoption 收口, 原三份逐字同形闭包)。
+fn accent_label(text: &str) -> Text {
+    Text::new(text.to_string())
+        .font_size(BODY_SIZE)
+        .bind_color(|app: &LogApp| app.theme.theme().on_accent())
+}
+
+/// accent 底通用钮: 可选前置图标 (icon-adoption)。图标色随主题走 `on_accent`
+/// —— `Button` 无 `bind_theme`, 构造期默认是 `LightTheme.on_accent()` 静态值,
+/// 不绑会在暗色主题里留残色。
+fn format_btn(
+    icon: Option<IconKind>,
+    label: Text,
+    on_click: impl Fn() -> Msg + 'static,
+) -> impl Widget {
+    let button = match icon {
+        Some(kind) => Button::themed(&LightTheme, label).icon(kind),
+        None => Button::themed(&LightTheme, label),
+    };
+    button
         .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
         .on_click(on_click)
 }
 
@@ -539,9 +569,10 @@ fn col_menu_card(bg: Color) -> impl Widget {
             .child(card_title("显示列"))
             .child(col_menu_rows())
             .child(format_btn(
+                Some(IconKind::Retry),
                 Text::new("恢复默认".to_string())
                     .font_size(BODY_SIZE)
-                    .color(Color::WHITE),
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::ResetColumns,
             )),
     )
@@ -856,9 +887,10 @@ fn sessions_card(bg: Color) -> impl Widget {
             .child(session_rows())
             .child(session_name_input())
             .child(format_btn(
+                Some(IconKind::Trash),
                 Text::new("删除".to_string())
                     .font_size(BODY_SIZE)
-                    .color(Color::WHITE),
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::DeleteSelectedSession,
             )),
     )
@@ -1003,6 +1035,28 @@ fn merge_tz_input() -> SubmitInput {
     )
 }
 
+/// 合并源动作行 (加源…/移除): 抽出为可测单点 —— 图标参与布局后的宽度守卫
+/// [`merge_actions_row_fits_card_width`] 直接量这一行。
+fn merge_actions_row() -> impl Widget {
+    Row::new()
+        .gap(8.0)
+        .cross_center()
+        .child(format_btn(
+            Some(IconKind::Plus),
+            Text::new("加源…".to_string())
+                .font_size(BODY_SIZE)
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            || Msg::PickMergeSource,
+        ))
+        .child(format_btn(
+            Some(IconKind::Trash),
+            Text::new("移除".to_string())
+                .font_size(BODY_SIZE)
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            || Msg::RemoveSelectedMergeSource,
+        ))
+}
+
 /// 卡体 (壳见 [`card_shell`]): 标题「合并源」+ 源行 + 加源/移除 + 退出合并。
 /// 「退出合并/返回合并」label 随态 —— `Text::bind` 每帧取 (建树冻结铁律)。
 fn merge_menu_card(bg: Color) -> impl Widget {
@@ -1019,24 +1073,12 @@ fn merge_menu_card(bg: Color) -> impl Widget {
             .child(merge_time_edit())
             .child(merge_offset_input())
             .child(merge_tz_input())
-            .child(
-                Row::new()
-                    .gap(8.0)
-                    .cross_center()
-                    .child(format_btn(
-                        Text::new("加源…".to_string())
-                            .font_size(BODY_SIZE)
-                            .color(Color::WHITE),
-                        || Msg::PickMergeSource,
-                    ))
-                    .child(format_btn(
-                        Text::new("移除".to_string())
-                            .font_size(BODY_SIZE)
-                            .color(Color::WHITE),
-                        || Msg::RemoveSelectedMergeSource,
-                    )),
-            )
+            .child(merge_actions_row())
+            // 图标偏差记账 (spec 表列 退出合并=Logout/返回合并=Back): 框架
+            // `Button::icon` 是静态值、无 bind_icon, 随态文案配一枚固定图标
+            // 会在另一态读错语义 → 按「不硬凑」留纯文字。
             .child(format_btn(
+                None,
                 Text::bind(|app: &LogApp| {
                     if app.workspace == crate::Workspace::Merge {
                         "退出合并".to_string()
@@ -1045,7 +1087,7 @@ fn merge_menu_card(bg: Color) -> impl Widget {
                     }
                 })
                 .font_size(BODY_SIZE)
-                .color(Color::WHITE),
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::ToggleMergeWorkspace,
             )),
     )
@@ -2474,6 +2516,99 @@ mod tests {
             w <= content_width(),
             "步进钮排自然宽 {w} > 卡片内容宽 {}: Row 不换行不裁剪, 会画出卡片右边界",
             content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫: 许可页两钮 (激活/获取付费层) 连图标后收在卡
+    /// 内容宽内 —— `Button::icon` 使每钮增宽 ≈ icon_size + spacing_xs。
+    #[test]
+    fn license_buttons_row_fits_card_width() {
+        let mut texts = TextBatch::default();
+        let mut row = license_buttons_row();
+        let w = row
+            .layout(Constraints::loose(Size::new(10_000.0, 100.0)), &mut texts)
+            .width;
+        assert!(
+            w <= content_width(),
+            "许可钮行自然宽 {w} > 卡片内容宽 {}: 图标加宽后顶穿卡右缘, 需收 padding",
+            content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫: 合并源动作行 (加源…/移除) 连图标后收在卡内容宽内。
+    #[test]
+    fn merge_actions_row_fits_card_width() {
+        let mut texts = TextBatch::default();
+        let mut row = merge_actions_row();
+        let w = row
+            .layout(Constraints::loose(Size::new(10_000.0, 100.0)), &mut texts)
+            .width;
+        assert!(
+            w <= content_width(),
+            "合并动作行自然宽 {w} > 卡片内容宽 {}: 图标加宽后顶穿卡右缘, 需收 padding",
+            content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫 (粗溢出): 四页签 + 矢量图标后, 卡上**墨迹起点**
+    /// 不越内容右缘。
+    ///
+    /// 局限如实记: `Tabs::layout` 撑满约束 (量不到自然宽)、页签几何字段私有、
+    /// `glyph_clips` 的 cmax 是无裁剪哨兵 —— 产品层拿不到页签墨迹右端。本条只
+    /// 抓「页签被图标推得整体越界」的粗溢出; 精观感 (页签内距/间隙贴边) 归
+    /// 人工验收 K1。图标宽度契约本身由框架锁 `vector_icon_grows_title_width`。
+    #[test]
+    fn settings_card_glyphs_start_within_content_width() {
+        let mut card = settings_card(AppTheme::Light);
+        let app = crate::LogApp::new_empty();
+        card.sync(&app);
+        let mut texts = TextBatch::default();
+        let mut rects = RectBatch::new();
+        let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 600.0)), &mut texts);
+        card.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        let content_right = (CARD_WIDTH - content_width()) / 2.0 + content_width();
+        let mut max_start = 0.0_f32;
+        for (pos, _cmin, _cmax) in texts.glyph_clips() {
+            max_start = max_start.max(pos[0]);
+        }
+        assert!(
+            max_start <= content_right,
+            "卡上墨迹起点 {max_start} 越过内容右界 {content_right} —— 页签/内容溢出"
+        );
+    }
+
+    /// icon-adoption 接线锁: accent 底标签色走 `Theme::on_accent`。
+    /// 切到许可页再画 (许可面板不活跃时不在树上)。暗色卡上**不应再出现纯白
+    /// 文字** —— 旧硬编码白字全退场 (A/B: 任一处改回 `Color::WHITE` 即红);
+    /// 浅色主题 `on_accent` = 白, 许可页应仍有白字 (0 = 绑定没接通)。
+    #[test]
+    fn accent_labels_use_on_accent_ink() {
+        fn white_text_count(theme: AppTheme) -> usize {
+            let mut card = settings_card(theme);
+            let mut app = crate::LogApp::new_empty();
+            app.theme = theme;
+            app.settings_tab = LICENSE_TAB_INDEX;
+            card.sync(&app);
+            let mut texts = TextBatch::default();
+            let mut rects = RectBatch::new();
+            let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 600.0)), &mut texts);
+            card.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+            texts
+                .instance_colors()
+                .iter()
+                .filter(|c| {
+                    (c.r - 1.0).abs() < 1e-3 && (c.g - 1.0).abs() < 1e-3 && (c.b - 1.0).abs() < 1e-3
+                })
+                .count()
+        }
+        assert_eq!(
+            white_text_count(AppTheme::Dark),
+            0,
+            "暗色主题下不该再有纯白 accent 前景 —— 标签没走 on_accent"
+        );
+        assert!(
+            white_text_count(AppTheme::Light) > 0,
+            "浅色主题 on_accent = 白, 许可页应存在白字 —— 0 说明绑定没接通"
         );
     }
 
