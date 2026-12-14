@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "danqing"
 version = "0.1.0"
-source = "git+https://github.com/14uncle/danqing#e96d9f7cfb29de6161340bdb414e90aac6fb00a9"
+source = "git+https://github.com/14uncle/danqing#6c46c7ea66aff7a74c954aeba65cf8c94f301f77"
 dependencies = [
  "arboard",
  "bytemuck",
