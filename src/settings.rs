@@ -316,37 +316,44 @@ fn key_input_box() -> impl Widget {
 /// 不会留残色。radius/padding 取自构造主题的间距 token —— 明暗两主题的
 /// 间距 token 相同, 只有颜色流动, 故构造期取哪个都无碍。
 fn license_buttons_row() -> impl Widget {
-    let label = accent_label;
-    let mut row = Row::new().gap(8.0).cross_center().child(
-        Button::themed(&LightTheme, label("激活"))
-            .icon(IconKind::Check)
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
-            .on_click(|| Msg::ActivateLicenseClicked),
-    );
+    let mut row = Row::new().gap(8.0).cross_center().child(activate_btn());
     if show_purchase_button() {
-        row = row.child(
-            // 购买在途时标签变「购买中…」(与 main.rs 的防重入闸配对;
-            // 按钮藏不了 —— 无运行时显隐绑定 —— 至少文案不撒谎)。
-            Button::themed(
-                &LightTheme,
-                Text::bind(|app: &LogApp| {
-                    if app.purchase_in_flight {
-                        "购买中…".to_string()
-                    } else {
-                        "获取付费层".to_string()
-                    }
-                })
-                .font_size(BODY_SIZE)
-                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
-            )
-            .icon(IconKind::Star)
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
-            .on_click(|| Msg::PurchasePaidLayer),
-        );
+        row = row.child(purchase_btn(|| Msg::PurchasePaidLayer));
     }
     row
+}
+
+/// 「激活」(许可页): 购买在途压淡禁点 —— 许可操作互斥, 防并发许可写
+/// (SPEC-ui-interaction-states A2; disabled 自带事件拦截 + 焦点跳过)。
+fn activate_btn() -> Button {
+    Button::themed(&LightTheme, accent_label("激活"))
+        .icon(IconKind::Check)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_disabled(|app: &LogApp| app.purchase_in_flight)
+        .on_click(|| Msg::ActivateLicenseClicked)
+}
+
+/// 「获取付费层」(许可页 + 升级对话框两处同用): 购买在途 = 框架加载脉冲
+/// (隐字隐图标只留脉冲)。旧「购买中…」文案切换退役 —— 手搓在途表现拆除,
+/// 统一走框架共享辅助 (SPEC-ui-interaction-states A1)。
+fn purchase_btn(on_click: impl Fn() -> Msg + 'static) -> Button {
+    Button::themed(&LightTheme, accent_label("获取付费层"))
+        .icon(IconKind::Star)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_loading(|app: &LogApp| app.purchase_in_flight)
+        .on_click(on_click)
+}
+
+/// 「已有 key？去激活」(升级对话框): 购买在途压淡禁点 (A2 许可互斥)。
+fn deactivate_btn() -> Button {
+    Button::themed(&LightTheme, accent_label("已有 key？去激活"))
+        .icon(IconKind::Key)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_disabled(|app: &LogApp| app.purchase_in_flight)
+        .on_click(|| Msg::UpgradeGotoActivate)
 }
 
 /// 「获取付费层」按钮显隐 (D8): 便携版在 `PURCHASE_URL` 回填前**隐藏**
@@ -377,33 +384,9 @@ fn license_feedback_text() -> impl Widget {
 /// 任一入口按钮 —— 故卡面无独立关闭钮。
 pub(crate) fn upgrade_overlay(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    let label = accent_label;
-    let mut buttons = Row::new().gap(8.0).cross_center().child(
-        Button::themed(&LightTheme, label("已有 key？去激活"))
-            .icon(IconKind::Key)
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
-            .on_click(|| Msg::UpgradeGotoActivate),
-    );
+    let mut buttons = Row::new().gap(8.0).cross_center().child(deactivate_btn());
     if show_purchase_button() {
-        buttons = buttons.child(
-            Button::themed(
-                &LightTheme,
-                Text::bind(|app: &LogApp| {
-                    if app.purchase_in_flight {
-                        "购买中…".to_string()
-                    } else {
-                        "获取付费层".to_string()
-                    }
-                })
-                .font_size(BODY_SIZE)
-                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
-            )
-            .icon(IconKind::Star)
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
-            .on_click(|| Msg::UpgradePurchase),
-        );
+        buttons = buttons.child(purchase_btn(|| Msg::UpgradePurchase));
     }
     let card = card_shell(
         t.background(),
@@ -458,22 +441,14 @@ pub(crate) fn export_menu_overlay_jsonl(theme: config::AppTheme) -> impl Widget 
 
 /// 卡体 (壳见 [`card_shell`]): 标题 + 格式钮行。
 fn export_menu_card(bg: Color, jsonl: bool) -> impl Widget {
-    let label = accent_label;
-    let mut rows =
-        Column::new()
-            .gap(12.0)
-            .cross_center()
-            .child(format_btn(None, label("原始行"), || {
-                Msg::ExportFormatChosen(ExportPick::Raw)
-            }));
+    let mut rows = Column::new()
+        .gap(12.0)
+        .cross_center()
+        .child(export_format_btn(ExportPick::Raw, "原始行"));
     if jsonl {
         rows = rows
-            .child(format_btn(None, label("JSON 美化"), || {
-                Msg::ExportFormatChosen(ExportPick::Pretty)
-            }))
-            .child(format_btn(None, label("CSV"), || {
-                Msg::ExportFormatChosen(ExportPick::Csv)
-            }));
+            .child(export_format_btn(ExportPick::Pretty, "JSON 美化"))
+            .child(export_format_btn(ExportPick::Csv, "CSV"));
     }
     card_shell(bg, card_column().child(card_title("导出格式")).child(rows))
 }
@@ -491,11 +466,7 @@ fn accent_label(text: &str) -> Text {
 /// accent 底通用钮: 可选前置图标 (icon-adoption)。图标色随主题走 `on_accent`
 /// —— `Button` 无 `bind_theme`, 构造期默认是 `LightTheme.on_accent()` 静态值,
 /// 不绑会在暗色主题里留残色。
-fn format_btn(
-    icon: Option<IconKind>,
-    label: Text,
-    on_click: impl Fn() -> Msg + 'static,
-) -> impl Widget {
+fn format_btn(icon: Option<IconKind>, label: Text, on_click: impl Fn() -> Msg + 'static) -> Button {
     let button = match icon {
         Some(kind) => Button::themed(&LightTheme, label).icon(kind),
         None => Button::themed(&LightTheme, label),
@@ -504,6 +475,16 @@ fn format_btn(
         .bind_color(|app: &LogApp| app.theme.theme().accent())
         .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
         .on_click(on_click)
+}
+
+/// 导出格式钮 (原始行 / JSON 美化 / CSV 三处同用): 导出在途压淡禁点 ——
+/// 20s 级窗口的可见反馈 (SPEC-ui-interaction-states A3); 「已有导出进行中」
+/// Warn 保留作后手。
+fn export_format_btn(pick: ExportPick, label_text: &str) -> Button {
+    format_btn(None, accent_label(label_text), move || {
+        Msg::ExportFormatChosen(pick)
+    })
+    .bind_disabled(|app: &LogApp| app.export_job.is_running())
 }
 
 /// 列管理弹层 (SPEC-v1x-table-column-config D3, 裁定①): 表头「列…」按钮/右键入口,
@@ -1041,20 +1022,23 @@ fn merge_actions_row() -> impl Widget {
     Row::new()
         .gap(8.0)
         .cross_center()
-        .child(format_btn(
-            Some(IconKind::Plus),
-            Text::new("加源…".to_string())
-                .font_size(BODY_SIZE)
-                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
-            || Msg::PickMergeSource,
-        ))
-        .child(format_btn(
-            Some(IconKind::Trash),
-            Text::new("移除".to_string())
-                .font_size(BODY_SIZE)
-                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
-            || Msg::RemoveSelectedMergeSource,
-        ))
+        .child(merge_action_btn(IconKind::Plus, "加源…", || {
+            Msg::PickMergeSource
+        }))
+        .child(merge_action_btn(IconKind::Trash, "移除", || {
+            Msg::RemoveSelectedMergeSource
+        }))
+}
+
+/// 合并源动作钮 (加源…/移除): 合并重建在途压淡禁点 (SPEC-ui-interaction-states
+/// A4) —— 可见反馈; AsyncJob 代次语义仍兜底拒旧轮。
+fn merge_action_btn(
+    icon: IconKind,
+    label_text: &str,
+    on_click: impl Fn() -> Msg + 'static,
+) -> Button {
+    format_btn(Some(icon), accent_label(label_text), on_click)
+        .bind_disabled(|app: &LogApp| app.merge_job_live)
 }
 
 /// 卡体 (壳见 [`card_shell`]): 标题「合并源」+ 源行 + 加源/移除 + 退出合并。
@@ -2610,6 +2594,122 @@ mod tests {
             white_text_count(AppTheme::Light) > 0,
             "浅色主题 on_accent = 白, 许可页应存在白字 —— 0 说明绑定没接通"
         );
+    }
+
+    // ---- interaction-states (SPEC-ui-interaction-states A1–A4) ----
+
+    /// A1 接线锁: 购买在途 = 框架加载脉冲 (`is_loading`), 平时非常态。
+    /// A/B: 摘 `purchase_btn` 的 `bind_loading` 即红。
+    #[test]
+    fn purchase_button_shows_loading_while_purchase_in_flight() {
+        let mut btn = purchase_btn(|| Msg::PurchasePaidLayer);
+        let mut app = crate::LogApp::new_empty();
+        btn.sync(&app);
+        assert!(!btn.is_loading(), "平时不该是加载态");
+        app.purchase_in_flight = true;
+        btn.sync(&app);
+        assert!(btn.is_loading(), "购买在途必须进加载态 (脉冲 + 隐字隐图标)");
+    }
+
+    /// A2 接线锁: 购买在途 激活/去激活 压淡禁点; 平时可点 (许可操作互斥)。
+    /// A/B: 摘任一 `bind_disabled` 即红。
+    #[test]
+    fn license_actions_disabled_while_purchase_in_flight() {
+        let mut activate = activate_btn();
+        let mut deactivate = deactivate_btn();
+        let mut app = crate::LogApp::new_empty();
+        activate.sync(&app);
+        deactivate.sync(&app);
+        assert!(
+            !activate.is_disabled() && !deactivate.is_disabled(),
+            "平时两钮都可点"
+        );
+        app.purchase_in_flight = true;
+        activate.sync(&app);
+        deactivate.sync(&app);
+        assert!(activate.is_disabled(), "购买在途「激活」应压淡禁点");
+        assert!(deactivate.is_disabled(), "购买在途「去激活」应压淡禁点");
+    }
+
+    /// A3 接线锁: 导出在途格式三钮压淡禁点。在途确定性构造 = `ExportJob::launch`
+    /// 同步置 running、只在 poll/invalidate 复位 —— **不 poll** 即在途, 不赌 worker
+    /// 线程竞态。A/B: 摘 `bind_disabled` 即红。
+    #[test]
+    fn export_format_buttons_disabled_while_export_running() {
+        use danqing_log::export::{ExportFormat, ExportSet};
+        use danqing_log::logfile::LogFile;
+        use std::sync::Arc;
+        let src = std::env::temp_dir().join(format!(
+            "danqing-log-is-export-src-{}.log",
+            std::process::id()
+        ));
+        let dest = std::env::temp_dir().join(format!(
+            "danqing-log-is-export-dest-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&src, b"a\nb\n").unwrap();
+        let file = Arc::new(LogFile::open(&src).unwrap());
+        let mut app = crate::LogApp::new_empty();
+        assert!(
+            app.export_job
+                .launch(file, ExportSet::all(2), ExportFormat::Raw, dest.clone())
+        );
+        let mut raw = export_format_btn(ExportPick::Raw, "原始行");
+        let mut pretty = export_format_btn(ExportPick::Pretty, "JSON 美化");
+        let mut csv = export_format_btn(ExportPick::Csv, "CSV");
+        for b in [&mut raw, &mut pretty, &mut csv] {
+            b.sync(&app);
+        }
+        assert!(
+            raw.is_disabled() && pretty.is_disabled() && csv.is_disabled(),
+            "导出在途格式三钮应压淡禁点"
+        );
+        app.export_job.invalidate();
+        raw.sync(&app);
+        assert!(!raw.is_disabled(), "导出收起后回可点");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// A4 接线锁: 合并重建在途 加源/移除 压淡禁点 (可见反馈; 代次语义仍兜底)。
+    /// A/B: 摘 `bind_disabled` 即红。
+    #[test]
+    fn merge_actions_disabled_while_merge_job_live() {
+        let mut add = merge_action_btn(IconKind::Plus, "加源…", || Msg::PickMergeSource);
+        let mut remove =
+            merge_action_btn(IconKind::Trash, "移除", || Msg::RemoveSelectedMergeSource);
+        let mut app = crate::LogApp::new_empty();
+        add.sync(&app);
+        remove.sync(&app);
+        assert!(!add.is_disabled() && !remove.is_disabled(), "平时两钮可点");
+        app.merge_job_live = true;
+        add.sync(&app);
+        remove.sync(&app);
+        assert!(
+            add.is_disabled() && remove.is_disabled(),
+            "合并重建在途应压淡禁点"
+        );
+    }
+
+    /// 收起对齐锁 (跨模块契约): 状态源复位 → loading/disabled 全收, 不得卡死
+    /// (loading 早退/滞留都会让用户读作「按钮坏了」)。
+    #[test]
+    fn loading_and_disabled_clear_with_state() {
+        let mut purchase = purchase_btn(|| Msg::PurchasePaidLayer);
+        let mut activate = activate_btn();
+        let mut app = crate::LogApp::new_empty();
+        app.purchase_in_flight = true;
+        purchase.sync(&app);
+        activate.sync(&app);
+        assert!(purchase.is_loading() && activate.is_disabled());
+        app.purchase_in_flight = false;
+        purchase.sync(&app);
+        activate.sync(&app);
+        assert!(
+            !purchase.is_loading(),
+            "购买收起后加载必收 (滞留 = 按钮永久脉冲)"
+        );
+        assert!(!activate.is_disabled(), "购买收起后禁用必收");
     }
 
     // ---- T4: 复选框换挂 (SPEC-checkbox-widget) ----
