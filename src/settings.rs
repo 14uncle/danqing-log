@@ -13,11 +13,11 @@ use std::any::Any;
 use danqing::event::MouseButton;
 use danqing::widget::{
     Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EventResult, IconKind, MsgQueue,
-    Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
+    Node, Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
 };
 use danqing::{
-    Color, Constraints, Edges, Event, Key, LightTheme, NamedKey, Point, Rect, RectBatch, Size,
-    TextBatch, Theme,
+    AnimationCtx, Color, Constraints, Edges, Event, ImageBatch, Key, LightTheme, NamedKey, Point,
+    Rect, RectBatch, Shadow, Size, TextBatch, Theme,
 };
 
 use crate::LogApp;
@@ -63,26 +63,124 @@ const PANEL_CONTENT_H: f32 = 211.0; // 2026-09-28: 快捷键页加 Ctrl+R 追踪
 /// 行文同号, 各写一个 14 会漂)。
 const BODY_SIZE: u16 = crate::view::FONT_SIZE;
 
-/// 弹层/设置卡壳 (bg **取值**传入 —— 传 `&T` 会被不透明返回类型捕获生命周期):
-/// 不透明底 + 圆角 + 内边距 + 定宽。内容列走 [`card_column`] (五卡同形)。
+/// 卡圆角 (卡底与软阴影同源共用 —— 阴影与卡圆角同心是观感判据)。
+const CARD_RADIUS: f32 = 12.0;
+
+/// 浮层软阴影档位 (SPEC-ui-visual-depth Q2: 层次 lg/md/md)。
+#[derive(Clone, Copy)]
+enum Elev {
+    /// 弹层浮卡 (导出格式 / 显示列 / 字段查询 / 会话 / 合并源)。
+    Md,
+    /// 居中模态大卡 (设置卡 / 升级提示)。
+    Lg,
+}
+
+/// 浮层软阴影壳 (SPEC-ui-visual-depth): 在子件 (卡底圆角矩形) **之前**铺
+/// `Theme::shadow_*` token 阴影 —— `push_soft_shadow` 契约: 同层先画阴影后画
+/// 实体, 靠绘制顺序遮叠, 不 `push_layer`。委托面照 `Center` 先例 (8 方法 +
+/// `children` 双口); focus/IME/hit 查询走 `children()` 遍历 (Center 同构)。
+///
+/// 阴影参数 **sync 每帧**从主题取 —— 构造期烘死是既有教训 (card_shell 底色同款,
+/// 回归锁 `settings_card_background_follows_theme_switch` 的病灶)。
+struct SoftShadow {
+    elev: Elev,
+    shadow: Shadow,
+    child: Node,
+}
+
+impl SoftShadow {
+    fn new(elev: Elev, child: impl Widget + 'static) -> Self {
+        Self {
+            elev,
+            // 占位值; sync 每帧从主题真取 (不烘死)。
+            shadow: Shadow {
+                offset: Point::new(0.0, 0.0),
+                blur_radius: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            child: Box::new(child),
+        }
+    }
+}
+
+impl Widget for SoftShadow {
+    fn sync(&mut self, state: &dyn std::any::Any) {
+        self.child.sync(state);
+        if let Some(app) = state.downcast_ref::<LogApp>() {
+            let t = app.theme.theme();
+            self.shadow = match self.elev {
+                Elev::Md => t.shadow_md(),
+                Elev::Lg => t.shadow_lg(),
+            };
+        }
+    }
+
+    fn animate(&mut self, ctx: &AnimationCtx) {
+        self.child.animate(ctx);
+    }
+
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        self.child.layout(constraints, texts)
+    }
+
+    fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        let s = self.shadow;
+        rects.push_soft_shadow(area, CARD_RADIUS, s.offset, s.blur_radius, s.color);
+        self.child.paint(area, rects, texts);
+    }
+
+    fn paint_image(&self, area: Rect, images: &mut ImageBatch) {
+        self.child.paint_image(area, images);
+    }
+
+    fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.child.event(event, area, msgs)
+    }
+
+    fn children(&self) -> &[Node] {
+        std::slice::from_ref(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        std::slice::from_mut(&mut self.child)
+    }
+}
+
+/// 弹层浮卡壳 (bg **取值**传入 —— 传 `&T` 会被不透明返回类型捕获生命周期):
+/// 不透明底 + 圆角 + 内边距 + 定宽 + `shadow_md` 投影。内容列走 [`card_column`]。
+/// 模态大卡 (设置卡/升级提示) 走 [`modal_card_shell`] 升 `shadow_lg` 档。
 ///
 /// 底色用 `background()` 而非 `surface()`: `surface` 是 `rgba(1,1,1,0.72)`
 /// (**半透明**, 框架的玻璃感), `surface_variant` 深色下也是半透明
 /// —— 主题里唯一两种配色都**不透明**的就是 `background()` (清屏 fallback 色,
 /// 必然是实色)。用户要求面板背景不透明, 故用它。
 ///
-/// **不描边** (用户 2026-09-13 定)。与底层的区分交给 scrim 就够: 卡外被压暗
-/// (实测 (18,18,24)), 卡内是不透明的 `background()` ((25,25,32))。
+/// **不描边** (用户 2026-09-13 定)。与底层的区分 = **scrim + 投影双层**
+/// (2026-12-14 visual-depth 起): 卡外被压暗 (实测 (18,18,24)) 之外, 卡沿再铺
+/// token 软阴影拉开悬浮层次; 卡内是不透明的 `background()` ((25,25,32))。
 /// 原先那圈 `border()` 在暗色下会渲染成 (131,131,135) 的亮框, 是**重复**的一道
 /// (scrim 已经在做区分) 且过重。注: `UiBox` 不调 `.border_color()` 就完全不画边,
-/// 所以这里是删掉而不是把 width 置 0。
+/// 所以这里是删掉而不是把 width 置 0。阴影**不是描边**, 不复活那圈边。
 /// 底色走**绑定**而非构造值: `view()` 只在启动时求值一次, 构造态的颜色
 /// 不会跟着主题切换走 (与标题栏同款的坑)。浅色启动、切到暗色 → 暗色 scrim 上
 /// 浮着一张浅色卡。回归锁: `settings_card_background_follows_theme_switch`。
 fn card_shell(bg: Color, body: impl Widget + 'static) -> impl Widget {
+    SoftShadow::new(Elev::Md, card_box(bg, body))
+}
+
+/// 模态大卡壳 (设置卡 + 升级提示): 与 [`card_shell`] 同壳, 投影升 `shadow_lg`
+/// 档 —— 居中模态大卡的悬浮高度与小浮卡不同, 一档会抹平层次
+/// (SPEC-ui-visual-depth A1/Q2)。
+fn modal_card_shell(bg: Color, body: impl Widget + 'static) -> impl Widget {
+    SoftShadow::new(Elev::Lg, card_box(bg, body))
+}
+
+/// 卡壳本体 (不带投影, 被 [`card_shell`] / [`modal_card_shell`] 包裹):
+/// 不透明底 + 圆角 + 内边距 + 定宽。
+fn card_box(bg: Color, body: impl Widget + 'static) -> impl Widget {
     UiBox::new(bg)
         .bind_color(|app: &LogApp| app.theme.theme().background())
-        .radius(12.0)
+        .radius(CARD_RADIUS)
         .child(Padding::new(
             Edges {
                 top: 24.0,
@@ -121,7 +219,7 @@ pub(crate) fn settings_overlay(theme: config::AppTheme) -> impl Widget {
 /// 「关于」页签里, 摆在页签外会与页签内容同屏重复 (用户指出)。
 fn settings_card(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    card_shell(
+    modal_card_shell(
         t.background(),
         card_column().child(close_row()).child(settings_tabs(&t)),
     )
@@ -388,7 +486,7 @@ pub(crate) fn upgrade_overlay(theme: config::AppTheme) -> impl Widget {
     if show_purchase_button() {
         buttons = buttons.child(purchase_btn(|| Msg::UpgradePurchase));
     }
-    let card = card_shell(
+    let card = modal_card_shell(
         t.background(),
         card_column()
             .child(
@@ -2710,6 +2808,225 @@ mod tests {
             "购买收起后加载必收 (滞留 = 按钮永久脉冲)"
         );
         assert!(!activate.is_disabled(), "购买收起后禁用必收");
+    }
+
+    // ---- visual-depth (SPEC-ui-visual-depth A1–A3) ----
+
+    /// 期望软阴影层 (由外到内 8 层), 与 `RectBatch::push_soft_shadow` 公式逐项
+    /// 同源: `t = (8-i)/9`, `spread = blur*t`, `rect = area.inset(-spread).translate(offset)`,
+    /// `alpha = color.a * (1-t) * (2/8)`, 圆角 = `radius + spread`。返回
+    /// (矩形, 圆角, [linear 色, alpha])。
+    fn expected_shadow_layers(area: Rect, radius: f32, s: Shadow) -> Vec<(Rect, f32, [f32; 4])> {
+        let n = 8.0_f32;
+        (0..8)
+            .map(|i| {
+                let t = (n - i as f32) / (n + 1.0);
+                let spread = s.blur_radius * t;
+                let alpha = s.color.a * (1.0 - t) * (2.0 / n);
+                (
+                    area.inset(-spread).translate(s.offset.x, s.offset.y),
+                    radius + spread,
+                    [
+                        danqing::srgb_to_linear(s.color.r),
+                        danqing::srgb_to_linear(s.color.g),
+                        danqing::srgb_to_linear(s.color.b),
+                        alpha,
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// 卡壳一画的实例账目 (几何/圆角/色三表 + 卡矩形)。
+    struct PaintedCard {
+        area: Rect,
+        rects: Vec<Rect>,
+        radii: Vec<[f32; 4]>,
+        colors: Vec<[f32; 4]>,
+    }
+
+    /// 画一个卡壳最小实例, 返回实例账目。
+    fn painted_card(w: &mut impl Widget) -> PaintedCard {
+        let mut texts = TextBatch::default();
+        let mut rects = RectBatch::new();
+        let sz = w.layout(
+            Constraints::loose(Size::new(10_000.0, 10_000.0)),
+            &mut texts,
+        );
+        let area = Rect::new(Point::ZERO, sz);
+        w.paint(area, &mut rects, &mut texts);
+        PaintedCard {
+            area,
+            rects: rects.instance_rects(),
+            radii: rects.instance_radii(),
+            colors: rects.instance_colors(),
+        }
+    }
+
+    fn minimal_body() -> Text {
+        Text::new("x".to_string()).font_size(BODY_SIZE)
+    }
+
+    /// 逐层对拍 (几何/圆角/色 1e-3 容差): 实得 8 层 == token 公式期望。
+    fn assert_shadow_layers(
+        what: &str,
+        area: Rect,
+        radius: f32,
+        s: Shadow,
+        rs: &[Rect],
+        radii: &[[f32; 4]],
+        colors: &[[f32; 4]],
+    ) {
+        let exp = expected_shadow_layers(area, radius, s);
+        for (i, (want_rect, want_r, want_c)) in exp.iter().enumerate() {
+            let got = rs[i];
+            assert!(
+                (got.origin.x - want_rect.origin.x).abs() < 1e-3
+                    && (got.origin.y - want_rect.origin.y).abs() < 1e-3
+                    && (got.size.width - want_rect.size.width).abs() < 1e-3
+                    && (got.size.height - want_rect.size.height).abs() < 1e-3,
+                "{what} 第 {i} 层阴影几何不符: 得 {got:?}, 期望 {want_rect:?}"
+            );
+            assert!(
+                (radii[i][0] - want_r).abs() < 1e-3,
+                "{what} 第 {i} 层阴影圆角不符: 得 {}, 期望 {want_r}",
+                radii[i][0]
+            );
+            for (k, (g, wv)) in colors[i].iter().zip(want_c.iter()).enumerate() {
+                assert!(
+                    (g - wv).abs() < 1e-3,
+                    "{what} 第 {i} 层阴影色[{k}]不符: 得 {g}, 期望 {wv}"
+                );
+            }
+        }
+    }
+
+    /// A 接线锁: 卡壳软阴影 8 层在卡底**之前** (顺序 + 计数), 几何走
+    /// `shadow_md` token 公式 (零硬编码)。A/B: 摘 `push_soft_shadow` 精确红。
+    #[test]
+    fn card_shell_paints_soft_shadow_beneath_background() {
+        let app = crate::LogApp::new_empty();
+        let mut card = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        assert!(
+            rs.len() >= 9,
+            "8 层阴影 + 卡底至少 9 实例, 实得 {}",
+            rs.len()
+        );
+        let s = app.theme.theme().shadow_md();
+        assert_shadow_layers("card_shell", area, CARD_RADIUS, s, &rs, &radii, &colors);
+        // 卡底 (第 8 实例) 必须在全部阴影层之后, 且是 background() 实色
+        // (遮叠顺序反了阴影会盖住卡面)。
+        let bg = app.theme.theme().background();
+        let bg_c = [
+            danqing::srgb_to_linear(bg.r),
+            danqing::srgb_to_linear(bg.g),
+            danqing::srgb_to_linear(bg.b),
+            bg.a,
+        ];
+        assert!(
+            colors[8]
+                .iter()
+                .zip(bg_c.iter())
+                .all(|(g, w)| (g - w).abs() < 1e-3),
+            "卡底应在第 8 实例 (阴影之后) 且色 = background(); 得 {:?}",
+            colors[8]
+        );
+    }
+
+    /// token 接线锁: 阴影参数全来自 `Theme::shadow_*` —— 换任何自定色值/半径
+    /// 即红 (期望值直接取 token, 不抄常数)。
+    #[test]
+    fn card_shadow_params_come_from_theme_token() {
+        let app = crate::LogApp::new_empty();
+        let mut card = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        // 明暗两主题逐一验 (token 同源委托, 但取值路径必须都走 theme)。
+        for theme in [
+            crate::config::AppTheme::Light,
+            crate::config::AppTheme::Dark,
+        ] {
+            let mut a = crate::LogApp::new_empty();
+            a.theme = theme;
+            let mut c = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+            c.sync(&a);
+            let PaintedCard {
+                area: ar,
+                rects: rr,
+                radii: ri,
+                colors: co,
+            } = painted_card(&mut c);
+            let s = a.theme.theme().shadow_md();
+            assert_shadow_layers("card_shell(token)", ar, CARD_RADIUS, s, &rr, &ri, &co);
+        }
+        // 首轮产物也对拍 (防循环变量遮蔽写错)。
+        let s = app.theme.theme().shadow_md();
+        assert_shadow_layers(
+            "card_shell(token-2)",
+            area,
+            CARD_RADIUS,
+            s,
+            &rs,
+            &radii,
+            &colors,
+        );
+    }
+
+    /// 层次分配锁: 模态大卡 (设置卡/升级提示) 投影 = `shadow_lg` 档
+    /// (blur 28), 不是浮卡的 `shadow_md` (16)。A/B: 摘档位区分即红。
+    #[test]
+    fn modal_cards_use_lg_elevation() {
+        let app = crate::LogApp::new_empty();
+        let lg = app.theme.theme().shadow_lg();
+        let md = app.theme.theme().shadow_md();
+        // 单点: modal_card_shell 本体
+        let mut card = modal_card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        assert_shadow_layers(
+            "modal_card_shell",
+            area,
+            CARD_RADIUS,
+            lg,
+            &rs,
+            &radii,
+            &colors,
+        );
+        // 消费点: 设置卡本体同样 lg 档
+        let mut settings = settings_card(crate::config::AppTheme::Dark);
+        settings.sync(&app);
+        let PaintedCard {
+            area: a2,
+            rects: r2,
+            radii: i2,
+            colors: c2,
+        } = painted_card(&mut settings);
+        assert_shadow_layers("settings_card", a2, CARD_RADIUS, lg, &r2, &i2, &c2);
+        // 反证: md 档的最外层外扩与 lg 不同 (16*8/9 ≈ 14.2 vs 28*8/9 ≈ 24.9)
+        let md_spread = md.blur_radius * 8.0 / 9.0;
+        let lg_spread = lg.blur_radius * 8.0 / 9.0;
+        let got_spread = (rs[0].size.width - area.size.width) / 2.0;
+        assert!(
+            (got_spread - lg_spread).abs() < 1e-3 && (got_spread - md_spread).abs() > 1.0,
+            "大卡最外层外扩 {got_spread} 应 = lg {lg_spread} 而非 md {md_spread}"
+        );
     }
 
     // ---- T4: 复选框换挂 (SPEC-checkbox-widget) ----

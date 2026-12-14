@@ -20,7 +20,7 @@ use std::cell::Cell;
 
 use danqing::event::MouseButton;
 use danqing::widget::{EventResult, MsgQueue, Widget};
-use danqing::{Color, Constraints, Event, Rect, RectBatch, Size, TextBatch, Theme};
+use danqing::{Color, Constraints, Event, Point, Rect, RectBatch, Shadow, Size, TextBatch, Theme};
 
 use crate::{LogApp, Msg, NoticeKind};
 
@@ -67,6 +67,8 @@ pub(crate) struct Toast {
     bg: Color,
     bar: Color,
     fg: Color,
+    /// 软阴影 token (SPEC-ui-visual-depth A4): sync 每帧从主题取, paint 先画。
+    shadow: Shadow,
     /// 命中同源缓存 (paint 写, event 读)。
     hit_rect: Cell<Rect>,
 }
@@ -79,6 +81,12 @@ impl Toast {
             bg: Color::TRANSPARENT,
             bar: Color::TRANSPARENT,
             fg: Color::TRANSPARENT,
+            // 占位值; sync 每帧从主题真取 (不烘死)。
+            shadow: Shadow {
+                offset: Point::new(0.0, 0.0),
+                blur_radius: 0.0,
+                color: Color::TRANSPARENT,
+            },
             hit_rect: Cell::new(Rect::default()),
         }
     }
@@ -93,6 +101,7 @@ impl Widget for Toast {
         self.bg = t.background();
         self.bar = t.danger();
         self.fg = t.text_primary();
+        self.shadow = t.shadow_md();
         match &app.notice {
             Some((text, NoticeKind::Warn)) => {
                 self.text = text.clone();
@@ -127,6 +136,11 @@ impl Widget for Toast {
         let content_w = texts.measure(&shown, px) + BAR_W + BAR_GAP + PAD_X * 2.0;
         let r = toast_rect(area, content_w);
         self.hit_rect.set(r);
+        // 软阴影先画 (SPEC-ui-visual-depth A4): push_soft_shadow 契约 = 同层
+        // 阴影先画实体后画, 靠绘制顺序遮叠。token `shadow_md` —— toast 画在
+        // 模态弹层之上, 覆盖对象任意, 悬浮分离感与弹层同档。
+        let s = self.shadow;
+        rects.push_soft_shadow(r, RADIUS, s.offset, s.blur_radius, s.color);
         // 不透明底 (card_shell 同款论据: surface 系半透明 token 不能当浮层底) + 圆角。
         rects.push_rect(r, self.bg, RADIUS);
         // 左色条 (Warn 语义色, 圆角内缩不顶角)。
@@ -215,6 +229,65 @@ mod tests {
     }
 
     const AREA: Rect = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+    /// SPEC-ui-visual-depth A4: toast 底**之前**铺 8 层软阴影 (token 几何),
+    /// 底/色条仍在阴影之后。A/B: 摘 `push_soft_shadow` 精确红。
+    #[test]
+    fn toast_paints_soft_shadow_beneath_background() {
+        let app = app_with_notice("先点选源再调", NoticeKind::Warn);
+        let t = synced_toast(&app);
+        let (rects, _texts) = paint_toast(&t, AREA);
+        let rs = rects.instance_rects();
+        let radii = rects.instance_radii();
+        let colors = rects.instance_colors();
+        assert!(
+            rs.len() >= 10,
+            "8 层阴影 + 底 + 色条至少 10 实例, 实得 {}",
+            rs.len()
+        );
+        let s = app.theme.theme().shadow_md();
+        let r = t.hit_rect.get();
+        let n = 8.0_f32;
+        for i in 0..8 {
+            let tt = (n - i as f32) / (n + 1.0);
+            let spread = s.blur_radius * tt;
+            let want = r.inset(-spread).translate(s.offset.x, s.offset.y);
+            let got = rs[i];
+            assert!(
+                (got.origin.x - want.origin.x).abs() < 1e-3
+                    && (got.origin.y - want.origin.y).abs() < 1e-3
+                    && (got.size.width - want.size.width).abs() < 1e-3
+                    && (got.size.height - want.size.height).abs() < 1e-3,
+                "toast 第 {i} 层阴影几何不符: 得 {got:?}, 期望 {want:?}"
+            );
+            assert!(
+                (radii[i][0] - (RADIUS + spread)).abs() < 1e-3,
+                "toast 第 {i} 层阴影圆角不符"
+            );
+            let alpha = s.color.a * (1.0 - tt) * (2.0 / n);
+            assert!(
+                (colors[i][3] - alpha).abs() < 1e-3,
+                "toast 第 {i} 层阴影 alpha 不符: 得 {}, 期望 {alpha}",
+                colors[i][3]
+            );
+        }
+        // 底 = 第 8 实例 (全部阴影之后), 色 = background()
+        let bg = app.theme.theme().background();
+        let bg_c = [
+            srgb_to_linear(bg.r),
+            srgb_to_linear(bg.g),
+            srgb_to_linear(bg.b),
+            bg.a,
+        ];
+        assert!(
+            colors[8]
+                .iter()
+                .zip(bg_c.iter())
+                .all(|(g, w)| (g - w).abs() < 1e-3),
+            "toast 底应在第 8 实例 (阴影之后); 得 {:?}",
+            colors[8]
+        );
+    }
 
     /// Warn → 画底 + 色条 + 文案三样; 底色不透明且 = 主题 background()。
     #[test]
