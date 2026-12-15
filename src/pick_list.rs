@@ -307,8 +307,16 @@ impl Widget for RowList {
         match event {
             Event::CursorMoved(p) => {
                 // hover 留痕仅可点行 (尾行不留痕)
-                self.hover
-                    .set(self.row_at(area, *p).filter(|&i| self.row_clickable(i)));
+                let hit = self.row_at(area, *p).filter(|&i| self.row_clickable(i));
+                self.hover.set(hit);
+                // 按下后拖出锚定行 = 取消按压（pressed 视觉与锚点一起复位）。
+                let anchor = self.pressed.borrow().clone();
+                if let Some(anchor) = anchor {
+                    let still_on_anchor = hit.is_some_and(|i| self.rows[i].1 == anchor);
+                    if !still_on_anchor {
+                        *self.pressed.borrow_mut() = None;
+                    }
+                }
                 EventResult::Ignored
             }
             Event::CursorLeft => {
@@ -1139,6 +1147,29 @@ mod tests {
             )),
             "release-inside 发 on_pick 载荷"
         );
+        // 按下后拖到另一行: pressed 视觉与锚点一起清空，抬起不触发
+        msgs.clear();
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        list.event(&Event::CursorMoved(Point::new(20.0, 4.0)), area, &mut msgs);
+        assert!(list.pressed.borrow().is_none(), "拖出锚定行应清 pressed");
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: Point::new(20.0, 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "拖出后抬起不得触发 on_pick");
         list.event(&Event::CursorLeft, area, &mut msgs);
         assert_eq!(list.hover.get(), None);
         assert_eq!(list.cursor_icon(), None);

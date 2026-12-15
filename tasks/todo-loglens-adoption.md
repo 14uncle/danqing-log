@@ -2,7 +2,7 @@
 
 Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan: `tasks/plan-loglens-adoption.md`
 所属能力地图：`../danqing/docs/specs/capability-map-ui-enrich-v2-2026-12-15.md` → module `loglens-adoption`
-状态：**待批准**（批准前不编码）
+状态：**implemented**（2026-12-15；T0–T7 全过；三件套 607 passed / 3 ignored；W1–W3 人工走查待用户）
 五阶段：spec ✅（已批）→ **plan（本文件）→ build（TDD red→green）→ review（变异验证）→ code-simplify**
 
 ---
@@ -154,13 +154,13 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** 三件套；按 `/agent-skills:code-review-and-quality` 五轴评审并做变异验证（建议：导出图标不随 running 切换 / 底栏 press 即触发 / 展开 chevron 两态互换 / 分析重跑错图标 / toast 叠层不画或关闭图标缺失 / 直方图/RowList pressed 视觉缺失，均应抓红并还原）；code-simplify 收口；回填 spec `Status: implemented` + 判据/交付记录、todo 全勾；确认 lock 钉 git rev、无 patch 残留。
 
 **Acceptance：**
-- [ ] `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` + `cargo test` 全绿，通过数记录
-- [ ] 变异验证记录（≥5 组全捕获并还原）
-- [ ] code-simplify 记录（行为零变化）
-- [ ] spec `Status: implemented` + 判据回填（danqing 提交）；todo 全勾
-- [ ] `Cargo.lock` git 来源新 rev；无 `.cargo/config.toml` patch；工作树只含本模块改动
+- [x] `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` + `cargo test` 全绿，通过数记录（607 passed / 3 ignored；基线 590 → +17 新测）
+- [x] 变异验证记录（7 组全捕获并还原：A 导出图标不切 Stop / B 底栏抬起在区外仍触发 / C chevron 两态互换 / D 分析重跑图标错 / E toast 叠层不画 / F RowList pressed 缺失 / G 直方图按下不记锚点）
+- [x] code-simplify 记录（`ui_kit::paint_icon` 去 Theme 参数；Bar 隐藏态清字段态；RowList 拖出清 pressed；过期注释清扫）
+- [x] spec `Status: implemented` + 判据回填（danqing 提交）；todo 全勾（W1–W3 人工走查除外）
+- [x] `Cargo.lock` git 来源新 rev（`bb24885f`）；无 `.cargo/config.toml` patch；工作树只含本模块改动
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；review 7 组变异全捕获 + simplify + spec/todo 回填；W1–W3 人工走查待用户）
 **Verification：** 三件套 + `git status`
 **Dependencies：** T1–T6
 **Files：** `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`、`tasks/todo-loglens-adoption.md`、`tasks/plan-loglens-adoption.md`
@@ -170,9 +170,9 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 
 ## Checkpoint D：完成
 
-- [ ] spec 成功判据 1–8 逐条有归属且勾选（第 8 条人工走查 W1–W3 待用户）
-- [ ] 全 LogLens 可点入口过交互反馈硬规则（框架组件不重复改造）
-- [ ] 三件套绿 + review / code-simplify 收口
+- [x] spec 成功判据 1–8 逐条有归属且勾选（第 8 条人工走查 W1–W3 待用户）
+- [x] 全 LogLens 可点入口过交互反馈硬规则（框架组件不重复改造）
+- [x] 三件套绿 + review / code-simplify 收口
 
 ## 人工走查（用户执行，可在 T7 后）
 

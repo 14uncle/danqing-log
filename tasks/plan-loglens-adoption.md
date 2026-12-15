@@ -2,7 +2,7 @@
 
 Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 所属能力地图：`../danqing/docs/specs/capability-map-ui-enrich-v2-2026-12-15.md` → module `loglens-adoption`
-状态：**待批准**（批准前不编码）
+状态：**implemented**（2026-12-15；T0–T7 全过；三件套 607 passed / 3 ignored；W1–W3 人工走查待用户）
 五阶段：spec ✅（已批 2026-12-15）→ **plan（本文件）→ build（TDD red→green）→ review（变异验证）→ code-simplify**
 
 ## Overview
@@ -42,7 +42,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 - [x] T5/T6 三件套全绿；`cargo run` 可编译（人工走查交用户）
 
 ### Phase 4: 收口
-- [ ] T7 review 变异验证（≥5 组）+ code-simplify + spec/todo 回填 + 交付记账
+- [x] T7 review 变异验证（≥5 组）+ code-simplify + spec/todo 回填 + 交付记账
 
 ## Risks and Mitigations
 

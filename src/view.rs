@@ -2609,7 +2609,7 @@ impl Widget for LogView {
                     // 书签竖条: 行号槽左缘 3px 满行高。金色行号单兵作战时扫屏不可见
                     // (用户实机「这功能体现在哪」), 竖条成列才能用余光扫到。
                     // x=EXPAND_W: 与 x=0 的选中 accent 竖条错位, 选中+书签同存时
-                    // 两条都可见; 表格模式的 +/- 在 [0,EXPAND_W) 内, 不撞。
+                    // 两条都可见; 表格模式的 chevron 图标在 [0,EXPAND_W) 内, 不撞。
                     rects.push_rect(
                         Rect::from_xywh(area.origin.x + EXPAND_W, y, 3.0, ROW_HEIGHT),
                         bookmark_color(self.theme),
@@ -4119,6 +4119,10 @@ impl Widget for Bar {
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
         if self.active == ActiveBar::Hidden {
+            // 隐藏态清掉按钮命中与 hover/pressed，防切模式后残留手型/按压态。
+            self.fields_btn_rect.set(Rect::default());
+            self.fields_hover.set(false);
+            self.fields_pressed.set(false);
             return;
         }
         let th = self.theme.theme();
@@ -4372,7 +4376,9 @@ impl Widget for Bar {
     }
 
     fn cursor_icon(&self) -> Option<CursorIcon> {
-        if self.fields_hover.get() || self.fields_pressed.get() {
+        if self.active != ActiveBar::Hidden
+            && (self.fields_hover.get() || self.fields_pressed.get())
+        {
             Some(CursorIcon::Pointer)
         } else {
             None
