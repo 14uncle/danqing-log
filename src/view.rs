@@ -4252,6 +4252,10 @@ impl Widget for Bar {
             ));
         } else {
             self.fields_btn_rect.set(Rect::default());
+            // 按钮消失（.log / 非过滤态 / 无 schema）: 同步清 hover/pressed，
+            // 防旧手型残留在不可点的过滤栏上。
+            self.fields_hover.set(false);
+            self.fields_pressed.set(false);
         }
         if hint_w > 0.0 {
             // 右对齐推 x: 提示尾端贴「字段…」左缘 (无按钮则贴栏右内边距),
@@ -9438,10 +9442,16 @@ mod tests {
             Constraints::loose(Size::new(600.0, FILTER_BAR_H)),
             &mut texts,
         );
+        bar.fields_hover.set(true);
+        bar.fields_pressed.set(true);
         bar.paint(area, &mut rects, &mut texts);
         assert!(
             bar.fields_btn_rect.get().size.width <= 0.0,
             ".log 不出「字段…」"
+        );
+        assert!(
+            !bar.fields_hover.get() && !bar.fields_pressed.get(),
+            "按钮消失时应清 hover/pressed，防手型残留"
         );
         // JSONL 表格 (有 schema) → 出按钮
         app.mode = ViewMode::Table;

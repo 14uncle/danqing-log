@@ -295,6 +295,18 @@ impl Widget for LevelHistogram {
                     .is_some_and(|q| app.parse_filter(q) == applied)
             });
         }
+        // 可点性变化（如清除筛选生效 / 子句表变化）: 不再可点的 hover/pressed 行
+        // 立即复位，防手型与高亮残留。
+        if self.hover.get().is_some_and(|i| !self.is_row_clickable(i)) {
+            self.hover.set(None);
+        }
+        if self
+            .pressed
+            .get()
+            .is_some_and(|i| !self.is_row_clickable(i))
+        {
+            self.pressed.set(None);
+        }
     }
 
     fn layout(&mut self, constraints: Constraints, _texts: &mut TextBatch) -> Size {
@@ -561,7 +573,9 @@ impl Widget for LevelHistogram {
     }
 
     fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
-        if self.hover.get().is_some() || self.pressed.get().is_some() {
+        if self.hover.get().is_some_and(|i| self.is_row_clickable(i))
+            || self.pressed.get().is_some_and(|i| self.is_row_clickable(i))
+        {
             Some(danqing::CursorIcon::Pointer)
         } else {
             None
@@ -1281,5 +1295,35 @@ mod tests {
             Some(Msg::Notice(_, crate::NoticeKind::Warn))
         ));
         let _ = app;
+    }
+
+    #[test]
+    fn clear_row_hover_and_pressed_reset_when_filter_removed() {
+        let (mut w, mut app) = synced_histogram("t4-clear-stale");
+        app.filter_applied = "level=ERROR*".into();
+        w.sync(&app);
+        assert_eq!(w.active, Some(Level::Error));
+        let area = Rect::from_xywh(0.0, 0.0, HIST_WIDTH, 600.0);
+        let p = row_point(area, CLEAR_ROW);
+        let mut q = MsgQueue::default();
+        w.event(&Event::CursorMoved(p), area, &mut q);
+        w.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut q,
+        );
+        assert_eq!(w.hover.get(), Some(CLEAR_ROW));
+        assert_eq!(w.pressed.get(), Some(CLEAR_ROW));
+
+        app.filter_applied.clear();
+        w.sync(&app);
+        assert_eq!(w.active, None);
+        assert_eq!(w.hover.get(), None, "清除筛选生效后清除行 hover 应复位");
+        assert_eq!(w.pressed.get(), None, "清除筛选生效后清除行 pressed 应复位");
+        assert_eq!(w.cursor_icon(), None, "不可点行不得残留手型");
     }
 }
