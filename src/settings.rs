@@ -12,8 +12,8 @@ use std::any::Any;
 
 use danqing::event::MouseButton;
 use danqing::widget::{
-    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EmptyState, EventResult, IconKind,
-    MsgQueue, Node, Overlay, Padding, Row, Switch, Tabs, Text, TextInput, Widget,
+    Box as UiBox, Button, Center, CloseButton, Column, EmptyState, EventResult, IconKind, MsgQueue,
+    Node, Overlay, Padding, Row, SegmentedControl, Switch, Tabs, Text, TextInput, Widget,
 };
 use danqing::{
     AnimationCtx, Color, Constraints, Edges, Event, ImageBatch, Key, LightTheme, NamedKey, Point,
@@ -402,7 +402,7 @@ fn general_content() -> impl Widget {
     Column::new()
         .gap(16.0)
         .cross_center()
-        .child(theme_dropdown())
+        .child(theme_row())
         .child(histogram_switch())
 }
 
@@ -428,7 +428,7 @@ fn histogram_switch() -> impl Widget {
                 .bind(|app: &LogApp| app.histogram_visible)
                 // `Switch::new()` 烘的是浅色 token —— 视图树只建一次, 不挂绑定
                 // 就会「切到暗色后开关轨道还是浅色的」(`Switch::bind_theme` 的 doc
-                // 正是为这个写的)。与 `theme_dropdown` 同法。
+                // 正是为这个写的)。与 `theme_selector` 同法。
                 .bind_theme(|app: &LogApp| app.theme.theme())
                 .on_toggle(|| Msg::ToggleHistogram),
         )
@@ -1450,13 +1450,35 @@ fn feedback_row() -> impl Widget {
     ))
 }
 
-/// 主题切换下拉选择器。
+/// 主题分段控件高度。
 ///
-/// 自足组件：展开、弹层渲染、键盘导航、点外收起全部由 `Dropdown` 自管
-/// (danqing fb4939f 起弹层走框架弹层通道), 应用侧只留一个选中回调。
-/// 迁移前这里是「控件 + 一个 45 行的 Overlay 装配函数 + 3 个 Msg + 2 个状态
-/// 字段」, 与 danqing showcase 同一份样板。
-fn theme_dropdown() -> impl Widget {
+/// `SegmentedControl` 默认取 `theme.control_height()` (36) —— 与同页「显示级别侧栏」的
+/// `Switch` 轨道 (20px) 并排大小不协调 (2026-12-15 用户实机反馈)。取 30: 比开关略高
+/// 一档 (分段是带文字的主控件), 又留出足够内边距 —— 选中填充内缩 2px × 2 后高 26,
+/// 15px 字号上下各有呼吸空间 (24 试过太紧, 用户对照参考图否掉)。
+const THEME_SEGMENT_HEIGHT: f32 = 30.0;
+
+/// 主题切换分段控件 (SPEC-ui-theme-segmented A): 两段「浅色 / 深色」常显
+/// 并排, 点击或 `←/→` 直接切换 —— 沿用既有 `Msg::SelectTheme(usize)` 通路
+/// (索引 ↔ `AppTheme` ↔ config.toml `mode` 同源)。段文案/顺序取自
+/// `AppTheme::options()` (与 `index()` 同序), 不另抄一份。
+fn theme_selector() -> SegmentedControl {
+    let mut control = SegmentedControl::themed(&LightTheme).height(THEME_SEGMENT_HEIGHT);
+    for label in AppTheme::options() {
+        control = control.segment(label);
+    }
+    control
+        .bind(|app: &LogApp| app.theme.index())
+        // 构造态烘的是浅色 token —— 不挂主题绑定的话, 切主题后段底色 /
+        // 选中填充停在旧主题色 (旧控件时代同款坑)。
+        .bind_theme(|app: &LogApp| app.theme.theme())
+        .on_change(Msg::SelectTheme)
+}
+
+/// 主题行 (常规页): 标签 + 分段控件。`SegmentedControl` 无 `.width()` 设置器
+/// (SPEC Q2), 取自然宽 —— 宽度守卫 `theme_selector_fits_general_content_row`
+/// 钉住不溢出 `content_width()`。
+fn theme_row() -> impl Widget {
     Row::new()
         .gap(8.0)
         .cross_center()
@@ -1465,15 +1487,7 @@ fn theme_dropdown() -> impl Widget {
                 .font_size(BODY_SIZE)
                 .bind_color(|app: &LogApp| app.theme.theme().text_secondary()),
         )
-        .child(
-            Dropdown::new(AppTheme::options())
-                .width(120.0)
-                .bind_selected(|app: &LogApp| app.theme.index())
-                // `Dropdown::new` 内部硬编码 `LightTheme` (dropdown.rs) ——
-                // 构造态颜色同样是烘死的, 必须挂绑定才会跟着切主题走。
-                .bind_theme(|app: &LogApp| app.theme.theme())
-                .on_select(Msg::SelectTheme),
-        )
+        .child(theme_selector())
 }
 
 /// 版本行高 —— 只在**有更新提示**时占位, 无提示时返回 0。
@@ -2090,6 +2104,243 @@ mod tests {
             left, 0,
             "切到浅色后卡里不该还剩暗色主题的 text_secondary —— 有 {left} 处即页签栏没挂 bind_theme"
         );
+    }
+
+    /// SPEC-ui-theme-segmented 锁 1: 主题分段两段均可点/键盘切换, 恰产
+    /// `Msg::SelectTheme(0/1)`; 点当前已选段零消息 (沿既有 Msg 通路, 零新能力)。
+    #[test]
+    fn theme_selector_emits_select_theme_for_both_segments() {
+        let app = crate::LogApp::new_empty(); // Light (index 0)
+        let mut sc = theme_selector();
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        assert!(size.width > 0.0 && size.height > 0.0, "分段须有真实几何");
+        let area = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+        let seg_center =
+            |i: usize| Point::new(size.width * (i as f32 + 0.5) / 2.0, size.height / 2.0);
+        let click = |sc: &mut SegmentedControl, i: usize, msgs: &mut MsgQueue| {
+            sc.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: seg_center(i),
+                },
+                area,
+                msgs,
+            );
+        };
+        let select_theme_msgs = |msgs: &MsgQueue| -> Vec<usize> {
+            msgs.iter()
+                .filter_map(|m| match m.downcast_ref::<Msg>() {
+                    Some(Msg::SelectTheme(i)) => Some(*i),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 点当前已选段 (浅色 = 0): 零消息
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 0, &mut msgs);
+        assert!(msgs.is_empty(), "点已选段不得产消息");
+        // 点「深色」(1): 恰一条 SelectTheme(1)
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 1, &mut msgs);
+        assert_eq!(
+            select_theme_msgs(&msgs),
+            vec![1],
+            "点「深色」须产 SelectTheme(1)"
+        );
+        // 点「浅色」(0): 恰一条 SelectTheme(0)
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 0, &mut msgs);
+        assert_eq!(
+            select_theme_msgs(&msgs),
+            vec![0],
+            "点「浅色」须产 SelectTheme(0)"
+        );
+        // 键盘 →/← 同款消息 (分段持焦后的导航路径)
+        let key = |k: Key| Event::Key {
+            key: k,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        let mut msgs = MsgQueue::new();
+        sc.event(&key(Key::Named(NamedKey::ArrowRight)), area, &mut msgs);
+        assert_eq!(select_theme_msgs(&msgs), vec![1], "→ 须切到「深色」");
+        let mut msgs = MsgQueue::new();
+        sc.event(&key(Key::Named(NamedKey::ArrowLeft)), area, &mut msgs);
+        assert_eq!(select_theme_msgs(&msgs), vec![0], "← 须切回「浅色」");
+    }
+
+    /// SPEC-ui-theme-segmented 锁 2: 选中段位置与配色每帧随 `LogApp.theme`
+    /// 流动 (`bind` + `bind_theme` 两件都挂)。构造态浅色 → sync 暗色: 选中
+    /// 填充落第二段且为暗色 accent、浅色 accent 零残留; 再切回浅色同理。
+    /// A/B: 漏 `bind` 选中错段 / 漏 `bind_theme` 旧色残留 → 精确红。
+    #[test]
+    fn theme_selector_active_and_colors_follow_app_theme() {
+        use danqing::theme::{DarkTheme, LightTheme};
+        let mut app = crate::LogApp::new_empty();
+        app.theme = AppTheme::Dark;
+        let mut sc = theme_selector(); // 构造态浅色
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        let area = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+
+        let find_fill = |rects: &RectBatch, c: Color| -> Option<Rect> {
+            let want = [
+                srgb_to_linear(c.r),
+                srgb_to_linear(c.g),
+                srgb_to_linear(c.b),
+            ];
+            rects
+                .instance_rects()
+                .into_iter()
+                .zip(rects.instance_colors())
+                .find(|(_, k)| {
+                    (k[0] - want[0]).abs() < 1e-3
+                        && (k[1] - want[1]).abs() < 1e-3
+                        && (k[2] - want[2]).abs() < 1e-3
+                })
+                .map(|(r, _)| r)
+        };
+
+        // 暗色: 选中填充 = 暗色 accent 且落第二段 (x 中心 > 半宽)
+        let mut rects = RectBatch::new();
+        sc.paint(area, &mut rects, &mut texts);
+        let dark_sel = find_fill(&rects, DarkTheme.accent()).expect("暗色下须画暗色 accent 选中段");
+        assert!(
+            dark_sel.origin.x + dark_sel.size.width / 2.0 > size.width / 2.0,
+            "暗色应选中第二段「深色」: {dark_sel:?} total_w={}",
+            size.width
+        );
+        assert!(
+            find_fill(&rects, LightTheme.accent()).is_none(),
+            "暗色下不得残留浅色 accent (bind_theme 没接通)"
+        );
+
+        // 切回浅色: 选中填充 = 浅色 accent 且落第一段, 暗色 accent 零残留
+        app.theme = AppTheme::Light;
+        sc.sync(&app);
+        let mut rects = RectBatch::new();
+        sc.paint(area, &mut rects, &mut texts);
+        let light_sel =
+            find_fill(&rects, LightTheme.accent()).expect("浅色下须画浅色 accent 选中段");
+        assert!(
+            light_sel.origin.x + light_sel.size.width / 2.0 < size.width / 2.0,
+            "浅色应选中第一段「浅色」: {light_sel:?} total_w={}",
+            size.width
+        );
+        assert!(
+            find_fill(&rects, DarkTheme.accent()).is_none(),
+            "切回浅色后不得残留暗色 accent"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 锁 3: 主题行自然宽不得超出内容宽 (控件无
+    /// `.width()`, 取自然宽的下界守卫); 常规页自然高仍 ≤ `PANEL_CONTENT_H`。
+    /// A/B: 控件撑宽超限 / 行高溢出 → 红。
+    #[test]
+    fn theme_selector_fits_general_content_row() {
+        let w = content_width();
+        let mut texts = TextBatch::default();
+        let mut row = theme_row();
+        let natural = row.layout(
+            Constraints::loose(Size::new(10_000.0, 10_000.0)),
+            &mut texts,
+        );
+        assert!(
+            natural.width <= w,
+            "主题行自然宽 {} 超出 content_width {w}",
+            natural.width
+        );
+        let mut general = general_content();
+        let h = natural_height(
+            &mut general,
+            Constraints::loose(Size::new(w, 10_000.0)),
+            &mut texts,
+        );
+        assert!(
+            h <= PANEL_CONTENT_H,
+            "常规页自然高 {h} 超出 PANEL_CONTENT_H {PANEL_CONTENT_H}"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 验收补锁: 主题分段高 30, 选中填充高 26 —— 比侧栏
+    /// 开关轨道 (20) 略高一档且留足内边距 (2026-12-15 用户实机反馈: 36 太大 /
+    /// 24 太紧, 对照参考图定 30)。
+    /// A/B: 去掉 `.height(THEME_SEGMENT_HEIGHT)` → 默认 36 精确红。
+    #[test]
+    fn theme_selector_height_coordinates_with_switch() {
+        use danqing::theme::LightTheme;
+        let app = crate::LogApp::new_empty();
+        let mut sc = theme_selector();
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        assert_eq!(
+            size.height, THEME_SEGMENT_HEIGHT,
+            "主题分段高须为协调后的 30 (36 太大 / 24 太紧)"
+        );
+        assert_eq!(THEME_SEGMENT_HEIGHT, 30.0);
+
+        // 选中填充: 内缩 2px × 2 后高 26 —— 15px 字号上下有呼吸空间。
+        let mut rects = RectBatch::new();
+        sc.paint(
+            Rect::from_xywh(0.0, 0.0, size.width, size.height),
+            &mut rects,
+            &mut texts,
+        );
+        let accent = LightTheme.accent();
+        let want = [
+            srgb_to_linear(accent.r),
+            srgb_to_linear(accent.g),
+            srgb_to_linear(accent.b),
+        ];
+        let fill = rects
+            .instance_rects()
+            .into_iter()
+            .zip(rects.instance_colors())
+            .find(|(_, k)| {
+                (k[0] - want[0]).abs() < 1e-3
+                    && (k[1] - want[1]).abs() < 1e-3
+                    && (k[2] - want[2]).abs() < 1e-3
+            })
+            .map(|(r, _)| r)
+            .expect("浅色下须画 accent 选中填充");
+        assert_eq!(
+            fill.size.height, 26.0,
+            "选中填充高须为 26 (分段高 30 内缩 2px×2)"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 锁 4: 换控件不动配置格式 —— 既有
+    /// `Msg::SelectTheme(1/0)` 落盘仍写 `mode = "dark"/"light"`。
+    #[test]
+    fn select_theme_msg_still_persists_config_mode_format() {
+        use danqing::App as _;
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-theme-persist-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+        app.update(Msg::SelectTheme(1));
+        let text = std::fs::read_to_string(&cfg).expect("SelectTheme(1) 须落盘 config.toml");
+        assert!(
+            text.contains("mode = \"dark\""),
+            "select 深色后 config 值格式须仍为 mode = \"dark\": {text}"
+        );
+        app.update(Msg::SelectTheme(0));
+        let text = std::fs::read_to_string(&cfg).expect("SelectTheme(0) 须落盘 config.toml");
+        assert!(
+            text.contains("mode = \"light\""),
+            "select 浅色后 config 值格式须仍为 mode = \"light\": {text}"
+        );
+        std::fs::remove_file(&cfg).ok();
     }
 
     /// 腿 A 接线锁: 「关于」页签角标随更新提示两态显隐 (SPEC-update-hint-ui)。

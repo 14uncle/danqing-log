@@ -2365,7 +2365,7 @@ fn apply_filter_keeps_raw_query_for_display() {
     );
 }
 
-/// 模态键盘门禁 (2026-09-14 用户实机): 设置卡开着、卡内下拉未持焦时
+/// 模态键盘门禁 (2026-09-14 用户实机): 设置卡开着、卡内控件未持焦时
 /// 按 ↑↓, 卡底下的日志区滚动了。卡内控件经焦点路由消费、不经 `app.event`;
 /// 能到这里的都是无人认领的键，除 Esc (关卡) 外一律吞掉。
 #[test]
@@ -3833,7 +3833,7 @@ fn settings_modal_does_not_leak_global_keys_behind_the_card() {
         assert!(leaked.is_empty(), "{name} 穿透了设置卡：{leaked}");
     }
     // **反向对照 —— 本测试第一版缺的就是这半边，于是漏掉了一个 Critical**:
-    // 卡内控件 (主题下拉 / 侧栏开关 / 关闭钮) 全靠**焦点分发**收键，而框架在
+    // 卡内控件 (主题分段 / 侧栏开关 / 关闭钮) 全靠**焦点分发**收键，而框架在
     // `app_key_filter` 返回 `Some` 时直接 return、不再分发 (`handler.rs:436-441`)。
     // 所以非全局键**必须**放行 (`None`), 否则卡内键盘全死 —— 而上一段
     // 「不该发生的副作用没发生」是**看不出**这一点的 (吞得越多它越绿)。
@@ -3845,9 +3845,9 @@ fn settings_modal_does_not_leak_global_keys_behind_the_card() {
         alt: false,
     };
     for (name, ev) in [
-        ("↓ (下拉导航)", plain(Key::Named(NamedKey::ArrowDown))),
+        ("←/→ (分段导航)", plain(Key::Named(NamedKey::ArrowLeft))),
         (
-            "Enter (下拉选中 / 关闭钮)",
+            "Enter (分段当前项 / 关闭钮)",
             plain(Key::Named(NamedKey::Enter)),
         ),
         ("Space (侧栏开关)", plain(Key::Named(NamedKey::Space))),
