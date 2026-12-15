@@ -37,3 +37,8 @@ pub(crate) fn paint_icon(
         .color(color);
     icon.paint(rect, rects, texts);
 }
+
+/// 非空矩形才返回 `Some`（`hit_area` 用：隐藏/未布局时返回 `None`）。
+pub(crate) fn hit_rect(rect: Rect) -> Option<Rect> {
+    (rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
+}

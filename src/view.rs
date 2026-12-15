@@ -4381,9 +4381,10 @@ impl Widget for Bar {
     /// 命中区域 = 整条过滤/搜索栏 (含「字段…」按钮): 框架只探测 `hit_area`
     /// 命中节点的 `cursor_icon`, 仅转发输入框会让「字段…」永远拿不到手型。
     fn hit_area(&self) -> Option<Rect> {
-        let area = self.area.get();
-        (self.active != ActiveBar::Hidden && area.size.width > 0.0 && area.size.height > 0.0)
-            .then_some(area)
+        if self.active == ActiveBar::Hidden {
+            return None;
+        }
+        crate::ui_kit::hit_rect(self.area.get())
     }
 
     fn reset_focus(&mut self) {

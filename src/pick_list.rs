@@ -380,8 +380,7 @@ impl Widget for RowList {
     }
 
     fn hit_area(&self) -> Option<Rect> {
-        let area = self.area.get();
-        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+        crate::ui_kit::hit_rect(self.area.get())
     }
 }
 

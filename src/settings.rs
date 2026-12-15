@@ -1014,10 +1014,8 @@ impl Widget for SubmitInput {
     /// 命中区域 = 输入框 ∪ 提交钮: 提交钮不在文字输入框命中区内, 不并上则
     /// `cursor_icon` 永远探测不到 (框架只在 hit_area 命中节点上查询光标)。
     fn hit_area(&self) -> Option<Rect> {
-        let ti = self.ti.hit_area();
-        let submit = self.submit_rect.get();
-        let submit = (submit.size.width > 0.0 && submit.size.height > 0.0).then_some(submit);
-        match (ti, submit) {
+        let submit = crate::ui_kit::hit_rect(self.submit_rect.get());
+        match (self.ti.hit_area(), submit) {
             (Some(a), Some(b)) => Some(union_rect(a, b)),
             (a, b) => a.or(b),
         }
@@ -1673,8 +1671,7 @@ impl Widget for VersionRow {
         if !self.has_hint {
             return None;
         }
-        let area = self.link_abs_area.get();
-        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+        crate::ui_kit::hit_rect(self.link_abs_area.get())
     }
 
     fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
@@ -1831,8 +1828,7 @@ impl Widget for Link {
         true
     }
     fn hit_area(&self) -> Option<Rect> {
-        let area = self.area.get();
-        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+        crate::ui_kit::hit_rect(self.area.get())
     }
 
     fn cursor_icon(&self) -> Option<danqing::CursorIcon> {

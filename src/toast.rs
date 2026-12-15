@@ -281,8 +281,11 @@ impl Widget for Toast {
     }
 
     fn hit_area(&self) -> Option<Rect> {
-        let rect = self.hit_rect.get();
-        (self.visible && rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
+        if self.visible {
+            crate::ui_kit::hit_rect(self.hit_rect.get())
+        } else {
+            None
+        }
     }
 }
 
