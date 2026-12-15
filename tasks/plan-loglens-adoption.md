@@ -36,10 +36,10 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 
 ### Phase 3: 浮层与设置卡
 - [x] T5 Warn toast 关闭图标 + hover/pressed 叠层 + Pointer + release 关闭（`src/toast.rs` + `tests.rs` 整树锁）
-- [ ] T6 设置卡 `SubmitInput` / `Link` pressed + Pointer + release（`src/settings.rs`）
+- [x] T6 设置卡 `SubmitInput` / `Link` pressed + Pointer + release（`src/settings.rs`）
 
 ### Checkpoint C
-- [ ] T5/T6 三件套全绿；`cargo run` 可编译（人工走查交用户）
+- [x] T5/T6 三件套全绿；`cargo run` 可编译（人工走查交用户）
 
 ### Phase 4: 收口
 - [ ] T7 review 变异验证（≥5 组）+ code-simplify + spec/todo 回填 + 交付记账

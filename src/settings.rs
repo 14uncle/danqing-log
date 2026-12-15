@@ -409,7 +409,7 @@ fn general_content() -> impl Widget {
 /// 「显示级别侧栏」开关 (P37 / T20)。
 ///
 /// **为什么需要它**: 侧栏被 `Ctrl+L` 收起后, 界面上没有任何「如何找回」的入口 ——
-/// 侧栏顶部那行只读提示随侧栏**一起消失**。⚙ 是设置卡的唯一入口, 找回入口就该在这儿。
+/// 侧栏顶部那行只读提示随侧栏**一起消失**。底栏「设置」是设置卡的唯一入口, 找回入口就该在这儿。
 ///
 /// **与 Ctrl+L 双向同步是免费得到的**: 开关读的是 `app.histogram_visible`, 两条路
 /// 改的是同一个状态、走同一个 `save_config` (整文件同源, 见 `config.rs` 的约定),
@@ -841,9 +841,13 @@ struct SubmitInput {
     ti: TextInput,
     submit_rect: std::cell::Cell<Rect>,
     submit_hover: std::cell::Cell<bool>,
+    /// 提交钮 pressed 锚点（左键按下 → release-inside 才提交）。
+    submit_pressed: std::cell::Cell<bool>,
     /// 钮色 (sync 每帧从主题取 —— 构造值烘死会「浅色启动切暗色钮字发灰」)。
     submit_accent: Color,
     submit_idle: Color,
+    /// pressed 钮色（accent 向 text_primary 压 18%）。
+    submit_pressed_color: Color,
     /// 提交钮标签。
     submit_label: &'static str,
     /// 提交钮预留宽 (layout 定宽; 命中宽 paint 实测, picker 56 = 行为不变)。
@@ -870,8 +874,11 @@ impl SubmitInput {
                 .placeholder(placeholder, Color::rgb(0.45, 0.45, 0.48)),
             submit_rect: std::cell::Cell::new(Rect::default()),
             submit_hover: std::cell::Cell::new(false),
+            submit_pressed: std::cell::Cell::new(false),
             submit_accent: Color::rgb(0.18, 0.35, 0.60),
             submit_idle: Color::rgb(0.4, 0.4, 0.42),
+            submit_pressed_color: Color::rgb(0.18, 0.35, 0.60)
+                .lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             submit_label,
             submit_w,
             focus_id,
@@ -894,6 +901,7 @@ impl Widget for SubmitInput {
             let t = app.theme.theme();
             self.submit_accent = t.accent();
             self.submit_idle = t.text_secondary();
+            self.submit_pressed_color = crate::ui_kit::pressed_over(self.submit_accent, &t);
         }
     }
 
@@ -920,8 +928,10 @@ impl Widget for SubmitInput {
         let line_h = texts.line_height(f32::from(BODY_SIZE));
         let base =
             area.origin.y + (area.size.height - line_h) / 2.0 + texts.ascent(f32::from(BODY_SIZE));
-        // hover 换 accent (发现性, Bar「字段…」同款)
-        let color = if self.submit_hover.get() {
+        // hover 换 accent / pressed 再压一档（发现性与按压反馈）
+        let color = if self.submit_pressed.get() {
+            self.submit_pressed_color
+        } else if self.submit_hover.get() {
             self.submit_accent
         } else {
             self.submit_idle
@@ -938,7 +948,16 @@ impl Widget for SubmitInput {
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
         match event {
             Event::CursorMoved(p) => {
-                self.submit_hover.set(self.submit_rect.get().contains(*p));
+                let inside = self.submit_rect.get().contains(*p);
+                self.submit_hover.set(inside);
+                if !inside {
+                    self.submit_pressed.set(false);
+                }
+                self.ti.event(event, area, msgs)
+            }
+            Event::CursorLeft => {
+                self.submit_hover.set(false);
+                self.submit_pressed.set(false);
                 self.ti.event(event, area, msgs)
             }
             Event::MouseInput {
@@ -946,7 +965,23 @@ impl Widget for SubmitInput {
                 pressed: true,
                 position,
                 ..
-            } if self.submit_rect.get().contains(*position) => self.submit(msgs),
+            } if self.submit_rect.get().contains(*position) => {
+                self.submit_pressed.set(true);
+                EventResult::Consumed
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position,
+                ..
+            } if self.submit_pressed.get() => {
+                self.submit_pressed.set(false);
+                if self.submit_rect.get().contains(*position) {
+                    self.submit(msgs)
+                } else {
+                    EventResult::Consumed
+                }
+            }
             Event::Key {
                 key: Key::Named(NamedKey::Enter),
                 pressed: true,
@@ -982,6 +1017,14 @@ impl Widget for SubmitInput {
 
     fn reset_focus(&mut self) {
         self.ti.reset_focus();
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.submit_hover.get() || self.submit_pressed.get() {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -1409,7 +1452,7 @@ const SHORTCUT_KEYS: [(&str, &str); 10] = [
     ("f", "跟随文件增长 (原始模式)"),
 ];
 
-/// 快捷键一览 —— 放设置卡而不是散在界面各处: 状态栏右下的 ⚙ 是「设置卡」的
+/// 快捷键一览 —— 放设置卡而不是散在界面各处: 状态栏右下的设置入口是「设置卡」的
 /// 唯一入口, 用户找说明会来这儿。
 ///
 /// **不再有「完整清单见 README」引导行** (2026-09-14 用户去掉): 商店版用户
@@ -1614,8 +1657,11 @@ struct Link {
     /// 行内形: layout 取自然宽, hover/下划线随文字块。
     inline: bool,
     hovered: bool,
+    /// pressed 锚点（左键按下 → release-inside 才发动作消息）。
+    pressed: bool,
     area: Rect,
     hover_bg: Color,
+    pressed_bg: Color,
     accent: Color,
 }
 
@@ -1637,8 +1683,10 @@ impl Link {
             action: Box::new(action),
             inline,
             hovered: false,
+            pressed: false,
             area: Rect::default(),
             hover_bg: Color::TRANSPARENT,
+            pressed_bg: Color::TRANSPARENT,
             accent: Color::rgb(0.18, 0.35, 0.60),
         }
     }
@@ -1654,6 +1702,7 @@ impl Widget for Link {
         if let Some(app) = state.downcast_ref::<LogApp>() {
             let t = app.theme.theme();
             self.hover_bg = t.surface_variant();
+            self.pressed_bg = crate::ui_kit::pressed_over(self.hover_bg, &t);
             self.accent = t.accent();
         }
     }
@@ -1668,7 +1717,9 @@ impl Widget for Link {
         size
     }
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
-        if self.hovered {
+        if self.pressed {
+            rects.push_rect(area, self.pressed_bg, 6.0);
+        } else if self.hovered {
             rects.push_rect(area, self.hover_bg, 6.0);
         }
         // 文本整行居中，下划线随行
@@ -1690,8 +1741,12 @@ impl Widget for Link {
         self.area = area;
         match event {
             Event::CursorMoved(p) => {
-                self.hovered = area.contains(*p);
-                if self.hovered {
+                let inside = area.contains(*p);
+                self.hovered = inside;
+                if !inside {
+                    self.pressed = false;
+                }
+                if inside {
                     EventResult::Consumed
                 } else {
                     EventResult::Ignored
@@ -1699,19 +1754,33 @@ impl Widget for Link {
             }
             Event::CursorLeft => {
                 self.hovered = false;
+                self.pressed = false;
                 EventResult::Ignored
             }
             Event::MouseInput {
+                button: MouseButton::Left,
                 pressed: true,
                 position,
                 ..
             } => {
                 if area.contains(*position) {
-                    msgs.push(Box::new((self.action)()));
+                    self.pressed = true;
                     EventResult::Consumed
                 } else {
                     EventResult::Ignored
                 }
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position,
+                ..
+            } if self.pressed => {
+                self.pressed = false;
+                if area.contains(*position) {
+                    msgs.push(Box::new((self.action)()));
+                }
+                EventResult::Consumed
             }
             _ => EventResult::Ignored,
         }
@@ -1721,6 +1790,14 @@ impl Widget for Link {
     }
     fn hit_area(&self) -> Option<Rect> {
         Some(self.area)
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hovered || self.pressed {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -2439,15 +2516,21 @@ mod tests {
         let size = row.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
         let link = row.link_abs(Rect::new(Point::ZERO, size));
         let mut msgs: MsgQueue = Vec::new();
-        let click = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point::new(
-                link.origin.x + link.size.width / 2.0,
-                link.origin.y + link.size.height / 2.0,
-            ),
-        };
-        let _ = row.event(&click, Rect::new(Point::ZERO, size), &mut msgs);
+        let p = Point::new(
+            link.origin.x + link.size.width / 2.0,
+            link.origin.y + link.size.height / 2.0,
+        );
+        for pressed in [true, false] {
+            let _ = row.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                Rect::new(Point::ZERO, size),
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::PerformUpdateAction))),
@@ -2463,13 +2546,20 @@ mod tests {
         let mut texts = TextBatch::default();
         let size = link.layout(Constraints::loose(Size::new(300.0, 32.0)), &mut texts);
         let mut msgs: MsgQueue = Vec::new();
-        let click = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point::new(size.width / 2.0, size.height / 2.0),
-        };
-        let r = link.event(&click, Rect::new(Point::ZERO, size), &mut msgs);
-        assert!(matches!(r, EventResult::Consumed));
+        let p = Point::new(size.width / 2.0, size.height / 2.0);
+        let mut last = EventResult::Ignored;
+        for pressed in [true, false] {
+            last = link.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                Rect::new(Point::ZERO, size),
+                &mut msgs,
+            );
+        }
+        assert!(matches!(last, EventResult::Consumed));
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -2719,15 +2809,17 @@ mod tests {
         input.ti.set_text("ER2");
         let r = input.submit_rect.get();
         let mut msgs = MsgQueue::new();
-        input.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
-            },
-            area,
-            &mut msgs,
-        );
+        for pressed in [true, false] {
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
+                },
+                area,
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -2831,15 +2923,17 @@ mod tests {
         input.ti.set_text("排障B");
         let r = input.submit_rect.get();
         let mut msgs = MsgQueue::new();
-        input.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
-            },
-            area,
-            &mut msgs,
-        );
+        for pressed in [true, false] {
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
+                },
+                area,
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -3597,5 +3691,219 @@ mod tests {
             "代表性行内容宽 {w} > 卡片内容宽 {}: 常量漂移了 (同源守卫)",
             content_width()
         );
+    }
+
+    // ---- loglens-adoption T6: SubmitInput / Link pressed + Pointer + release ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    #[test]
+    fn submit_input_pressed_color_pointer_and_release_only() {
+        use danqing::widget::Widget;
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-t6-submit-{}.toml",
+            std::process::id()
+        ));
+        let mut input = picker_input();
+        let app = LogApp::new_empty_at(Some(cfg.clone()));
+        input.sync(&app);
+        input.ti.set_text("ER3");
+        let area = Rect::from_xywh(0.0, 0.0, 320.0, 32.0);
+        let mut texts = TextBatch::new();
+        let size = input.layout(Constraints::loose(Size::new(320.0, 32.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        let r = input.submit_rect.get();
+        let p = Point::new(r.origin.x + r.size.width / 2.0, 16.0);
+        let mut msgs = MsgQueue::new();
+
+        // hover → Pointer + hover 色
+        input.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert!(input.submit_hover.get());
+        assert_eq!(input.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(input.submit_accent)),
+            "hover 提交钮应画 accent 色"
+        );
+
+        // press → 不发消息 + pressed 色
+        assert_eq!(
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下当帧不提交");
+        assert!(input.submit_pressed.get());
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(input.submit_pressed_color)),
+            "pressed 提交钮应画 accent 压一档色"
+        );
+
+        // release-inside → 提交
+        assert_eq!(
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::PickerSubmit(v)) if v == "ER3"
+            )),
+            "release-inside 提交带出框内值"
+        );
+        assert!(!input.submit_pressed.get());
+
+        // 按下后拖出 → 清 pressed、抬起不提交
+        msgs.clear();
+        input.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        input.event(&Event::CursorMoved(Point::new(2.0, 2.0)), area, &mut msgs);
+        assert!(!input.submit_pressed.get(), "拖出应清 pressed");
+        input.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: Point::new(2.0, 2.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "拖出抬起不提交");
+        input.event(&Event::CursorLeft, area, &mut msgs);
+        assert!(!input.submit_hover.get());
+        assert_eq!(input.cursor_icon(), None);
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    #[test]
+    fn link_pressed_backdrop_pointer_and_release_only() {
+        let mut link = Link::new("问题反馈", "https://example.invalid/y");
+        let mut texts = TextBatch::default();
+        let size = link.layout(Constraints::loose(Size::new(300.0, 32.0)), &mut texts);
+        let area = Rect::new(Point::ZERO, size);
+        // sync 一次以拿到主题派生色（构造值仅占位）
+        let app = crate::LogApp::new_empty();
+        link.sync(&app);
+        let p = Point::new(size.width / 2.0, size.height / 2.0);
+        let mut msgs: MsgQueue = Vec::new();
+
+        link.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert!(link.hovered);
+        assert_eq!(link.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        link.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(link.hover_bg)),
+            "Link hover 应画 hover_bg"
+        );
+
+        assert_eq!(
+            link.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下当帧不发 OpenUrl");
+        assert!(link.pressed);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        link.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(link.pressed_bg)),
+            "Link pressed 应画 pressed_bg"
+        );
+        assert!(!rects.instance_colors().contains(&lin(link.hover_bg)));
+
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::OpenUrl(u)) if u == "https://example.invalid/y"
+            )),
+            "release-inside 发 OpenUrl"
+        );
+        assert!(!link.pressed);
+
+        // 按下后拖出 → 清 pressed、抬起不发
+        msgs.clear();
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        link.event(&Event::CursorLeft, area, &mut msgs);
+        assert!(!link.pressed);
+        assert!(!link.hovered);
+        assert_eq!(link.cursor_icon(), None);
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "离窗后抬起不发 OpenUrl");
     }
 }

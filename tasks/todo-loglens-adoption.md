@@ -130,12 +130,12 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** `settings.rs`：`SubmitInput` 新增 `submit_pressed`，pressed 色 `accent.lerp(text_primary, 0.18)`；左键 press 锚点 → release-inside 调用 `submit`（Enter 立即提交不变）；拖出/离窗复位；`cursor_icon()` hover/pressed Pointer。`Link` 新增 `pressed`，pressed 底 `hover_bg(surface_variant).lerp(text_primary, 0.18)`、文字/下划线保持 accent；左键 press 锚点 → release-inside 发动作消息；拖出/离窗复位；`cursor_icon()` Pointer；`VersionRow` 转发事件时状态保持。TDD 先红后绿。
 
 **Acceptance：**
-- [ ] `SubmitInput` pressed 色断言（≠idle/hover）；press-only 不提交、release-inside 产出提交 Msg、拖出取消；Enter 立即提交保持；Pointer
-- [ ] `Link` pressed 底断言（≠hover 底）；press-only 不发 `OpenUrl`/`PerformUpdateAction`、release-inside 发；拖出取消；Pointer；常显下划线保持
-- [ ] 既有 settings 布局/主题绑定/版本行测试零回退
-- [ ] 测试红→绿记录；三件套绿
+- [x] `SubmitInput` pressed 色断言（≠idle/hover）；press-only 不提交、release-inside 产出提交 Msg、拖出取消；Enter 立即提交保持；Pointer
+- [x] `Link` pressed 底断言（≠hover 底）；press-only 不发 `OpenUrl`/`PerformUpdateAction`、release-inside 发；拖出取消；Pointer；常显下划线保持
+- [x] 既有 settings 布局/主题绑定/版本行测试零回退
+- [x] 测试红→绿记录（红灯：`submit_pressed`/`submit_pressed_color`/`Link.pressed`/`pressed_bg` 缺失编译红；绿：settings 52 测全过、全量 607 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；SubmitInput pressed 色 + release 提交 + Pointer；Link pressed 底 + release 触发 + Pointer；4 条既有 press-only 测试同步）
 **Verification：** `cargo test settings` + `cargo test`
 **Dependencies：** T1
 **Files：** `src/settings.rs`
@@ -145,7 +145,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 
 ## Checkpoint C
 
-- [ ] T5/T6 红→绿；三件套全绿；`cargo run` 可编译（人工走查 W1–W3 交用户）
+- [x] T5/T6 红→绿；三件套全绿；`cargo run` 可编译（人工走查 W1–W3 交用户）
 
 ---
 
