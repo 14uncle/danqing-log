@@ -1011,8 +1011,16 @@ impl Widget for SubmitInput {
         self.ti.selected_text()
     }
 
+    /// 命中区域 = 输入框 ∪ 提交钮: 提交钮不在文字输入框命中区内, 不并上则
+    /// `cursor_icon` 永远探测不到 (框架只在 hit_area 命中节点上查询光标)。
     fn hit_area(&self) -> Option<Rect> {
-        self.ti.hit_area()
+        let ti = self.ti.hit_area();
+        let submit = self.submit_rect.get();
+        let submit = (submit.size.width > 0.0 && submit.size.height > 0.0).then_some(submit);
+        match (ti, submit) {
+            (Some(a), Some(b)) => Some(union_rect(a, b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn reset_focus(&mut self) {
@@ -1026,6 +1034,15 @@ impl Widget for SubmitInput {
             None
         }
     }
+}
+
+/// 两矩形并集 (含点命中并集; 用于输入框 + 内嵌提交钮的 hit_area)。
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    Rect::from_xywh(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// picker 值框 (SPEC-v1x-field-picker-ui): 提交 = `PickerSubmit` (值随信);
@@ -1554,6 +1571,8 @@ struct VersionRow {
     /// 两者调用 —— 与旧 `btn_area` 同一款帧序约定)。
     status_x: std::cell::Cell<f32>,
     link_area: std::cell::Cell<Rect>,
+    /// link 的绝对区域缓存 (paint/event 写入; `hit_area` 无 area 参数可读)。
+    link_abs_area: std::cell::Cell<Rect>,
 }
 
 impl VersionRow {
@@ -1567,6 +1586,7 @@ impl VersionRow {
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             status_x: std::cell::Cell::new(0.0),
             link_area: std::cell::Cell::new(Rect::default()),
+            link_abs_area: std::cell::Cell::new(Rect::default()),
         }
     }
 
@@ -1594,6 +1614,10 @@ impl Widget for VersionRow {
             self.has_hint = true;
         } else {
             self.has_hint = false;
+            // 提示消失: 内嵌 link 的 hover/pressed 一并复位, 防重建时残留。
+            self.action_link.hovered = false;
+            self.action_link.pressed = false;
+            self.link_abs_area.set(Rect::default());
         }
     }
 
@@ -1620,6 +1644,7 @@ impl Widget for VersionRow {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.link_abs_area.set(self.link_abs(area));
         if !self.has_hint {
             return;
         }
@@ -1637,10 +1662,27 @@ impl Widget for VersionRow {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.link_abs_area.set(self.link_abs(area));
         if !self.has_hint {
             return EventResult::Ignored;
         }
         self.action_link.event(event, self.link_abs(area), msgs)
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        if !self.has_hint {
+            return None;
+        }
+        let area = self.link_abs_area.get();
+        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.has_hint {
+            self.action_link.cursor_icon()
+        } else {
+            None
+        }
     }
 }
 
@@ -1659,7 +1701,8 @@ struct Link {
     hovered: bool,
     /// pressed 锚点（左键按下 → release-inside 才发动作消息）。
     pressed: bool,
-    area: Rect,
+    /// 绝对区域 (paint/event 缓存; layout 只算尺寸, 不得写相对零点覆盖)。
+    area: std::cell::Cell<Rect>,
     hover_bg: Color,
     pressed_bg: Color,
     accent: Color,
@@ -1684,7 +1727,7 @@ impl Link {
             inline,
             hovered: false,
             pressed: false,
-            area: Rect::default(),
+            area: std::cell::Cell::new(Rect::default()),
             hover_bg: Color::TRANSPARENT,
             pressed_bg: Color::TRANSPARENT,
             accent: Color::rgb(0.18, 0.35, 0.60),
@@ -1712,11 +1755,10 @@ impl Widget for Link {
         } else {
             constraints.max().width
         };
-        let size = constraints.constrain(Size::new(w, LINK_ROW_H));
-        self.area = Rect::new(Point::ZERO, size);
-        size
+        constraints.constrain(Size::new(w, LINK_ROW_H))
     }
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         if self.pressed {
             rects.push_rect(area, self.pressed_bg, 6.0);
         } else if self.hovered {
@@ -1738,7 +1780,7 @@ impl Widget for Link {
         );
     }
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
-        self.area = area;
+        self.area.set(area);
         match event {
             Event::CursorMoved(p) => {
                 let inside = area.contains(*p);
@@ -1789,7 +1831,8 @@ impl Widget for Link {
         true
     }
     fn hit_area(&self) -> Option<Rect> {
-        Some(self.area)
+        let area = self.area.get();
+        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
     }
 
     fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
@@ -2187,7 +2230,10 @@ mod tests {
     /// `Msg::SelectTheme(0/1)`; 点当前已选段零消息 (沿既有 Msg 通路, 零新能力)。
     #[test]
     fn theme_selector_emits_select_theme_for_both_segments() {
-        let app = crate::LogApp::new_empty(); // Light (index 0)
+        // 隔离真实用户配置: 本测试假定浅色启动 (index 0), 不能受本机 config.toml 影响。
+        let cfg =
+            std::env::temp_dir().join(format!("danqing-log-theme-sel-{}.toml", std::process::id()));
+        let app = crate::LogApp::new_empty_at(Some(cfg)); // Light (index 0)
         let mut sc = theme_selector();
         sc.sync(&app);
         let mut texts = TextBatch::new();
@@ -2355,7 +2401,12 @@ mod tests {
     #[test]
     fn theme_selector_height_is_pinned_to_30() {
         use danqing::theme::LightTheme;
-        let app = crate::LogApp::new_empty();
+        // 隔离真实用户配置: 本测试检查浅色构造态, 不能受本机 config.toml 影响。
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-theme-height-{}.toml",
+            std::process::id()
+        ));
+        let app = crate::LogApp::new_empty_at(Some(cfg));
         let mut sc = theme_selector();
         sc.sync(&app);
         let mut texts = TextBatch::new();
@@ -3722,6 +3773,12 @@ mod tests {
         input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
         let r = input.submit_rect.get();
         let p = Point::new(r.origin.x + r.size.width / 2.0, 16.0);
+        let hit = input.hit_area().expect("渲染后应有 hit_area");
+        assert!(hit.contains(p), "hit_area 应并入提交钮 (框架手型探测前提)");
+        assert!(
+            hit.contains(Point::new(10.0, 16.0)),
+            "hit_area 应覆盖文字输入框"
+        );
         let mut msgs = MsgQueue::new();
 
         // hover → Pointer + hover 色
@@ -3905,5 +3962,52 @@ mod tests {
             &mut msgs,
         );
         assert!(msgs.is_empty(), "离窗后抬起不发 OpenUrl");
+
+        // 绝对区域缓存: layout 后 hit_area 不得被重置为布局零点; paint 写绝对区
+        let offset_area = Rect::from_xywh(40.0, 24.0, size.width, size.height);
+        let mut layout_texts = TextBatch::default();
+        link.layout(
+            Constraints::loose(Size::new(300.0, 32.0)),
+            &mut layout_texts,
+        );
+        let mut rects = RectBatch::new();
+        let mut paint_texts = TextBatch::default();
+        link.paint(offset_area, &mut rects, &mut paint_texts);
+        assert_eq!(link.hit_area(), Some(offset_area), "hit_area 应为绝对区域");
+    }
+
+    #[test]
+    fn version_row_forwards_inline_link_hit_area_and_pointer() {
+        let mut row = VersionRow::new();
+        row.has_hint = true;
+        row.hint_status = "有新版本".to_string();
+        let area = Rect::from_xywh(0.0, 0.0, 300.0, VERSION_ROW_H);
+        let mut layout_texts = TextBatch::default();
+        row.layout(
+            Constraints::loose(Size::new(300.0, VERSION_ROW_H)),
+            &mut layout_texts,
+        );
+        let mut rects = RectBatch::new();
+        let mut paint_texts = TextBatch::default();
+        row.paint(area, &mut rects, &mut paint_texts);
+        let hit = row
+            .hit_area()
+            .expect("has_hint 时 VersionRow 应转发内嵌 Link 的 hit_area");
+        assert!(hit.size.width > 0.0 && hit.size.height > 0.0);
+        let center = Point::new(
+            hit.origin.x + hit.size.width / 2.0,
+            hit.origin.y + hit.size.height / 2.0,
+        );
+        let mut msgs = MsgQueue::new();
+        row.event(&Event::CursorMoved(center), area, &mut msgs);
+        assert_eq!(
+            row.cursor_icon(),
+            Some(danqing::CursorIcon::Pointer),
+            "悬停内嵌 Link 时 VersionRow 应转发手型"
+        );
+        row.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(row.cursor_icon(), None);
+        row.has_hint = false;
+        assert_eq!(row.hit_area(), None, "has_hint=false 时无命中区");
     }
 }

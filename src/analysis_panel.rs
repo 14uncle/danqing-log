@@ -93,6 +93,11 @@ pub(crate) struct AnalysisPanel {
     /// 按下锚点行 (可点行才记): 抬起时与命中行比对, 同才触发。
     /// 与 hover 分家 —— 按下拖出再抬起不该触发, 也不该残留高亮。
     pressed: Cell<Option<usize>>,
+    /// 按下时的模式 (false = 选择器态, true = 结果态): 按下期间后台结果交付
+    /// 会切换行义, 抬起须校验模式一致, 防同行号被解释成另一动作。
+    pressed_result: Cell<bool>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: Cell<Rect>,
     // 主题色 sync 期解析缓存, paint 零查表 (与 histogram 同款)。
     bg: Color,
     text_primary: Color,
@@ -121,6 +126,8 @@ impl AnalysisPanel {
             running: false,
             hover: Cell::new(None),
             pressed: Cell::new(None),
+            pressed_result: Cell::new(false),
+            area: Cell::new(Rect::default()),
             bg: Color::rgb(1.0, 1.0, 1.0),
             text_primary: Color::rgb(0.12, 0.12, 0.12),
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
@@ -265,6 +272,9 @@ impl Widget for AnalysisPanel {
         self.hover_bg = crate::ui_kit::hover_bg(&t);
         self.pressed_bg = crate::ui_kit::pressed_bg(&t);
         self.accent_pressed = crate::ui_kit::pressed_over(self.accent, &t);
+        let prev_visible = self.visible;
+        let prev_result_some = self.result.is_some();
+        let prev_columns_src = self.columns_src;
         self.visible = app.histogram_visible;
         self.has_schema = app.has_file && app.schema.is_some();
         // 列名缓存: schema 指针变了才重建
@@ -277,8 +287,17 @@ impl Widget for AnalysisPanel {
         }
         self.result = app.analysis_result.clone();
         self.running = app.analysis_running;
-        // 过滤串变了且没重跑 = 旧结果 (D8: 留着但标注, 不静默作废)
         self.stale = self.result.is_some() && app.analysis_filter_src != app.filter_applied;
+        // 可见性 / picker↔result 模式 / 列集变化: 旧 hover 行号与按下锚点失效,
+        // 必须复位 —— 否则结果交付后同行号会被解释成另一动作 (如 Back)。
+        if !self.visible
+            || self.visible != prev_visible
+            || self.result.is_some() != prev_result_some
+            || self.columns_src != prev_columns_src
+        {
+            self.hover.set(None);
+            self.pressed.set(None);
+        }
         // N4 空态件每帧同步 (bind_theme 颜色流)
         self.empty.sync(state);
     }
@@ -300,6 +319,7 @@ impl Widget for AnalysisPanel {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         if area.size.width < 1.0 || area.size.height < 1.0 {
             return;
         }
@@ -592,6 +612,7 @@ impl Widget for AnalysisPanel {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         // hover: 只在**可点**行上留痕, 光标驱动 (直方图同款) —— 评审 R2:
         // 原先只在按下瞬间置位, 字段行没有悬停反馈 (「可点行无 hover = 用户
         // 不知道能点」), 且按下拖出再抬起会残留高亮。
@@ -632,18 +653,22 @@ impl Widget for AnalysisPanel {
             // 锚点只记可点行; 点在有东西的地方一律吞掉, 不穿透到底层列表。
             self.pressed
                 .set(row.filter(|&r| self.row_clickable(area, r)));
+            if self.pressed.get().is_some() {
+                self.pressed_result.set(self.result.is_some());
+            }
             return if row.is_some() {
                 EventResult::Consumed
             } else {
                 EventResult::Ignored
             };
         }
-        // 抬起: 与按下锚点同一条可点行才触发 (按下拖出再抬起 = 取消)。
+        // 抬起: 与按下锚点同一条可点行、同一模式才触发 (按下拖出再抬起 = 取消;
+        // 按下期间 picker↔result 切换 = 行义已变, 取消)。
         let anchor = self.pressed.take();
         let Some(row) = row else {
             return EventResult::Ignored;
         };
-        if anchor != Some(row) {
+        if anchor != Some(row) || self.result.is_some() != self.pressed_result.get() {
             return EventResult::Consumed;
         }
         if self.result.is_some() {
@@ -682,6 +707,12 @@ impl Widget for AnalysisPanel {
         } else {
             None
         }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let area = self.area.get();
+        (self.visible && self.has_schema && area.size.width >= 1.0 && area.size.height >= 1.0)
+            .then_some(area)
     }
 }
 
@@ -1500,5 +1531,66 @@ mod tests {
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalyzeField(_)))),
             "拖出后抬起不得触发分析"
         );
+    }
+
+    #[test]
+    fn picker_press_cancels_when_result_arrives_before_release() {
+        let mut app = result_app("t3-mode-switch");
+        let saved = app.analysis_result.clone().expect("result_app 带结果");
+        app.analysis_result = None;
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let p = row_center(1);
+        let mut msgs = MsgQueue::default();
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert_eq!(panel.pressed.get(), Some(1));
+        // 后台分析在按下期间交付结果 → 模式切换成结果视图
+        app.analysis_result = Some(saved);
+        panel.sync(&app);
+        assert_eq!(panel.pressed.get(), None, "picker→result 切换应清锚点");
+        assert_eq!(panel.hover.get(), None, "模式切换应清 hover");
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalysisBack))),
+            "picker 锚点不得被错当结果态 Back 行触发"
+        );
+        assert!(panel.cursor_icon().is_none(), "切换后无 hover 不应残留手型");
+    }
+
+    #[test]
+    fn hit_area_covers_painted_panel_and_clears_when_hidden() {
+        let mut app = result_app("t3-hit");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        let hit = panel.hit_area().expect("可见面板应有 hit_area");
+        assert!(hit.contains(Point::new(HIST_WIDTH / 2.0, PAD_Y + ROW_H / 2.0)));
+        app.histogram_visible = false;
+        panel.sync(&app);
+        assert_eq!(panel.hit_area(), None, "隐藏后 hit_area 应为 None");
     }
 }

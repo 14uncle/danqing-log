@@ -167,6 +167,8 @@ pub(crate) struct LevelHistogram {
     hover: std::cell::Cell<Option<usize>>,
     /// 可点行 pressed 锚点（左键按下 → release-inside 才触发）。
     pressed: std::cell::Cell<Option<usize>>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: std::cell::Cell<Rect>,
     // 主题色在 sync 期解析并缓存, paint 期零查表 (与 view.rs 同款)。
     bg: Color,
     text_primary: Color,
@@ -195,6 +197,7 @@ impl LevelHistogram {
             active: None,
             hover: std::cell::Cell::new(None),
             pressed: std::cell::Cell::new(None),
+            area: std::cell::Cell::new(Rect::default()),
             bg: Color::rgb(1.0, 1.0, 1.0),
             text_primary: Color::rgb(0.12, 0.12, 0.12),
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
@@ -308,6 +311,7 @@ impl Widget for LevelHistogram {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         // 归零即不画 —— 与 layout 的判定同一依据 (宽度), 不重复判断 visible。
         if area.size.width < 1.0 {
             return;
@@ -481,6 +485,7 @@ impl Widget for LevelHistogram {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         if area.size.width < 1.0 {
             return EventResult::Ignored;
         }
@@ -561,6 +566,11 @@ impl Widget for LevelHistogram {
         } else {
             None
         }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let area = self.area.get();
+        (area.size.width >= 1.0 && area.size.height >= 1.0).then_some(area)
     }
 }
 
@@ -1128,6 +1138,10 @@ mod tests {
         assert!(
             rects.instance_colors().contains(&lin(w.hover_bg)),
             "可点桶行 hover 应画 hover_bg"
+        );
+        assert!(
+            w.hit_area().is_some_and(|hit| hit.contains(p)),
+            "渲染后 hit_area 应覆盖直方图区域 (框架手型探测前提)"
         );
 
         q.clear();

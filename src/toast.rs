@@ -279,6 +279,11 @@ impl Widget for Toast {
             None
         }
     }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let rect = self.hit_rect.get();
+        (self.visible && rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +532,10 @@ mod tests {
         let center = Point::new(
             r.origin.x + r.size.width / 2.0,
             r.origin.y + r.size.height / 2.0,
+        );
+        assert!(
+            t.hit_area().is_some_and(|hit| hit.contains(center)),
+            "可见 toast 的 hit_area 应覆盖自身矩形 (框架手型探测前提)"
         );
         let mut msgs = MsgQueue::new();
 

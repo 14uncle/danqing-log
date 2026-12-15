@@ -3695,7 +3695,10 @@ impl Widget for LogView {
     /// 「只有条上/标识上才手型」只能靠 `CursorMoved` 缓存的位置 (`hover_bar` /
     /// `hover_expand`) 判断。框架每帧重算光标, 与那两份缓存同频, 不会用到过期位置。
     fn cursor_icon(&self) -> Option<CursorIcon> {
-        if self.hover_handle.get().is_some() || self.col_w_drag.get().is_some() {
+        if self.hover_handle.get().is_some()
+            || self.col_w_drag.get().is_some()
+            || self.col_move_drag.get().is_some()
+        {
             return Some(CursorIcon::EwResize);
         }
         if self.hover_bar.get().is_some()
@@ -3876,6 +3879,8 @@ pub(crate) struct Bar {
     fields_pressed: std::cell::Cell<bool>,
     /// 「字段…」让位宽 (paint 先测后存; `hint_reserved` 同纪律)。
     fields_reserved: std::cell::Cell<f32>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: std::cell::Cell<Rect>,
 }
 
 impl Bar {
@@ -3900,6 +3905,7 @@ impl Bar {
             fields_hover: std::cell::Cell::new(false),
             fields_pressed: std::cell::Cell::new(false),
             fields_reserved: std::cell::Cell::new(0.0),
+            area: std::cell::Cell::new(Rect::default()),
         }
     }
 
@@ -4118,6 +4124,7 @@ impl Widget for Bar {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         if self.active == ActiveBar::Hidden {
             // 隐藏态清掉按钮命中与 hover/pressed，防切模式后残留手型/按压态。
             self.fields_btn_rect.set(Rect::default());
@@ -4272,6 +4279,7 @@ impl Widget for Bar {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         let active = self.active;
         if active == ActiveBar::Hidden {
             return EventResult::Ignored;
@@ -4366,8 +4374,12 @@ impl Widget for Bar {
         self.active_input().and_then(|t| t.selected_text())
     }
 
+    /// 命中区域 = 整条过滤/搜索栏 (含「字段…」按钮): 框架只探测 `hit_area`
+    /// 命中节点的 `cursor_icon`, 仅转发输入框会让「字段…」永远拿不到手型。
     fn hit_area(&self) -> Option<Rect> {
-        self.active_input().and_then(|t| t.hit_area())
+        let area = self.area.get();
+        (self.active != ActiveBar::Hidden && area.size.width > 0.0 && area.size.height > 0.0)
+            .then_some(area)
     }
 
     fn reset_focus(&mut self) {
@@ -8204,6 +8216,11 @@ mod tests {
         );
         assert_eq!(v.col_move_drag.get(), Some((0, 1)), "升级且缝隙 = 1");
         assert!(v.header_press.is_none());
+        assert_eq!(
+            v.cursor_icon(),
+            Some(danqing::CursorIcon::EwResize),
+            "换位拖拽期间光标不得回退默认箭头"
+        );
         v.event(
             &Event::MouseInput {
                 button: MouseButton::Left,
@@ -9455,6 +9472,10 @@ mod tests {
         );
         let th = app.theme.theme();
         let point = Point::new(r.origin.x + r.size.width / 2.0, FILTER_BAR_H / 2.0);
+        assert!(
+            bar.hit_area().is_some_and(|hit| hit.contains(point)),
+            "Bar 的 hit_area 应覆盖「字段…」按钮 (框架手型探测前提)"
+        );
         // hover → Pointer + hover 底
         let mut msgs = MsgQueue::new();
         bar.event(&Event::CursorMoved(point), area, &mut msgs);

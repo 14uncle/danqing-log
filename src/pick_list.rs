@@ -92,6 +92,8 @@ pub(crate) struct RowList {
     /// 按下拖出再抬不触发; **按下与抬起之间 sync 换数据也不误触发**
     /// (评审 R4: 存行号会让 live-tail 轮转窗口的点击送错列 —— 载荷即行身份)。
     pressed: RefCell<Option<String>>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: Cell<Rect>,
 }
 
 impl RowList {
@@ -125,6 +127,7 @@ impl RowList {
             accent_pressed: Color::rgb(0.18, 0.35, 0.60).lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             hover: Cell::new(None),
             pressed: RefCell::new(None),
+            area: Cell::new(Rect::default()),
         }
     }
 
@@ -222,6 +225,7 @@ impl Widget for RowList {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         let line_h = texts.line_height(f32::from(crate::view::FONT_SIZE));
         let base_off = (ROW_H - line_h) / 2.0 + texts.ascent(f32::from(crate::view::FONT_SIZE));
         let pressed_payload = self.pressed.borrow().clone();
@@ -304,6 +308,7 @@ impl Widget for RowList {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         match event {
             Event::CursorMoved(p) => {
                 // hover 留痕仅可点行 (尾行不留痕)
@@ -372,6 +377,11 @@ impl Widget for RowList {
         } else {
             None
         }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let area = self.area.get();
+        (area.size.width > 0.0 && area.size.height > 0.0).then_some(area)
     }
 }
 
@@ -1107,6 +1117,10 @@ mod tests {
         assert!(
             rects.instance_colors().contains(&lin(list.hover_bg)),
             "hover 行应画 hover_bg"
+        );
+        assert!(
+            list.hit_area().is_some_and(|hit| hit.contains(p)),
+            "渲染后 hit_area 应覆盖 RowList 区域 (框架手型探测前提)"
         );
 
         list.event(
