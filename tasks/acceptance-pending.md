@@ -2,7 +2,7 @@
 
 - @author 十四叔
 - @date 2026/09/23
-- 状态: **A–N 十四组全部验收完毕** —— A–F 26 条 2026-09-27 / H、I 2026-09-29 / G 组 2026-10-07 / J、K、L、M 组 2026-12-14 / N 组 2026-12-15（首跑缺陷 2 条修复后复验过）用户实机全过
+- 状态: **A–O 十五组全部验收完毕** —— A–F 26 条 2026-09-27 / H、I 2026-09-29 / G 组 2026-10-07 / J、K、L、M 组 2026-12-14 / N 组 2026-12-15（首跑缺陷 2 条修复后复验过）/ O 组 2026-12-15（首跑缺陷 1 条 + 二轮反馈 3 条处理后）用户实机全过
   ~~G 组 (merge-timeline 九条)~~ ✅ **2026-10-07 用户实机全过**
   (付费态 key 本地激活, 与 B/F 同一条通路; D 闸「移除」场景复验一并通过)
 - 范围: danqing-log 全部实机验收项。已验收通过的不再列（licensing /
@@ -16,7 +16,8 @@
   ~~K UI 跟进·icon-adoption 五条~~ ✅（2026-12-14 用户实机）/
   ~~L UI 跟进·interaction-states 五条~~ ✅（2026-12-14 用户实机）/
   ~~M UI 跟进·visual-depth 五条~~ ✅（2026-12-14 用户实机）/
-  ~~N UI 跟进·empty-state 六条~~ ✅（2026-12-15 用户实机，首跑缺陷修复后复验）
+  ~~N UI 跟进·empty-state 六条~~ ✅（2026-12-15 用户实机，首跑缺陷修复后复验）/
+  ~~O UI 跟进·context-menus 五条~~ ✅（2026-12-15 用户实机，首跑缺陷 + 二轮反馈处理后）
 - **唯一遗留（不属清单条目, 挂收银台开业待办）**: 真付费获取链路未验 ——
   本次 B/F 付费态经 license key 本地激活取得（09-20 已走通的通路）; 商店
   add-on entitlement（AddOnLicenses 映射真机）与代销 key 真购买 → 激活,
@@ -230,6 +231,31 @@
 | N3/N5 首跑 | 两张弹层卡只剩空态孤悬中央, 名字框/删除钮、加源行/时间参数/退出合并全被推出卡外 | `EmptyState::layout` **填充语义** (返回约束上限) —— SwapWhen 原样交给 Column, 整列撑成约束高 | SwapWhen b 侧定高槽位 `EMPTY_SLOT_H=140` (内容自然高 ~108 + 呼吸) | `empty_state_slot_does_not_inflate_card` (修复前精确红: 卡高 900) |
 | N4 首跑 | 「无数据可分析」贴窗口底缘、说明被裁 (user 字段枚举全空) | `result_logical_rows` 枚举臂空态算 0 内容行 —— 账画不同源, 内容区≈0 | 空态块自占 5 行账目 (数值臂空态虚占 7 行同修) | `empty_result_reserves_room_for_empty_state` (修复前精确红: 实得 4 行) |
 
+## O. UI 跟进·context-menus（五条; 2026-12-15 记账）—— ✅ 2026-12-15 用户实机全过（首跑缺陷 1 条 + 二轮反馈 3 条处理后）
+
+> 机器半边 **585 绿**（578 基线 + 7 新锁: 表头右键零入口/手势红线/复制逐字节/书签目标/
+> 几何可点/双主题/hover 屏蔽; A/B 精确红在案; P29 旧锁与旧表头 D3 锁随验收裁改就地改判）。
+> spec `docs/specs/SPEC-ui-context-menus.md`（实现记 7 条）。启动: `tools/run-log-dev.bat`。
+> 全部免费层可验（原 O4 合并源卡行右键已按用户 2026-12-15 裁决去掉）。
+
+| # | 验收项 | 步骤 | 预期 | ✓ |
+|---|---|---|---|---|
+| O1 | 表格模式行右键 | JSONL 表格模式右键某行 | 菜单光标锚点、三目+分隔线；复制行/复制单元格值内容对（含展开子行/滚出视口格）；夹书签生效；菜单展开期移动鼠标时底层行 hover 不亮 | [x] |
+| O2 | 原始模式行右键 | .log 右键某行；表格模式行号槽/展开区右键 | 原始模式两项（无「复制单元格值」）；表格模式行号槽/展开区点「复制单元格值」= 行兜底 | [x] |
+| O3 | 入口与手势 | 表头右键；「列…」按钮左键；行区右键后走双击选词/框选/列宽手柄 | **表头右键无动作**（入口已去掉；「列…」按钮仍开显示列面板）；左键手势全不扰、文本选区不动 | [x] |
+| ~~O4~~ | ~~合并源卡行右键~~ | — | **2026-12-15 用户裁去掉**（不验） | — |
+| O5 | 菜单键盘/收起 | ↑↓/Enter/Esc；点外点一下 | 导航可用、Enter 激活、Esc/点外收起；hover 高亮照常（不与底层行 hover 同亮） | [x] |
+| O6 | 双主题 | 深浅各开一次菜单 | 菜单底不透、shadow_md 投影、hover 高亮可辨（硬规则） | [x] |
+
+**验收中缺陷记录 (O 组首跑 + 二轮反馈, 2026-12-15)**:
+
+| 发现 | 现象 | 根因 | 修复 | 锁 |
+|---|---|---|---|---|
+| O1/O2 首跑 | 打开 .jsonl 与 .log 行右键均无菜单 | LogView 内部宿主只把 `row_menus` 经 `children()` 喂给根派发，字段子节点的 `sync`/`layout` 无框架自动传播：`ContextMenu::layout` 从未跑 ⇒ `menu_size` 恒 0/`rows` 空（`popup_area` 为零尺寸 Rect 仍 `Some`，旧锁测不到）；暗色主题亦不流动 | `LogView::layout` 布局两菜单 + `LogView::sync` 转发两菜单 sync + `row_menu` 补 `bind_theme` | `row_menu_popup_has_geometry_and_is_clickable_after_log_view_layout`（修复前精确红 `0×0`）+ `row_menu_follows_app_theme`（修复前精确红） |
+| O 组二轮 1 | 合并源卡行右键菜单不需要 | 用户验收裁决去掉 B | `settings.rs` 撤 `merge_row_menu`，回裸 `merge_source_rows()`；镜像锁删 | —（范围裁撤） |
+| O 组二轮 2 | 表头右键弹出显示列面板，用户裁去掉该入口 | 旧 D3 第二入口保留 | 删 `LogView::event` 表头右键分支；列管理只留「列…」按钮 | `header_right_click_opens_no_menu` + `header_right_click_opens_nothing_and_cols_button_is_sole_entry` |
+| O 组二轮 3 | 右键菜单移动鼠标时 hover 同时命中底层表格行 | `CursorMoved` 全树广播，菜单展开期 LogView 仍按屏下坐标算 `hover_row` | 菜单开着时转发菜单 hover 后清空自身 hover 缓存短路 | `open_row_menu_suppresses_underlying_row_hover`（A/B 修复前 `hover_row=3`） |
+
 ## 回填规则
 
 1. 实机验一项勾一项; **同步回填所属 spec 人工验收节**（A→
@@ -239,11 +265,12 @@
    G→`SPEC-v1x-merge-timeline.md`; H→`SPEC-notice-visibility.md`;
    I→`SPEC-checkbox-widget.md`; J→`SPEC-ui-framework-repin.md`; K→`SPEC-ui-icon-adoption.md`;
    L→`SPEC-ui-interaction-states.md`; M→`SPEC-ui-visual-depth.md`;
-   N→`SPEC-ui-empty-state.md`;
+   N→`SPEC-ui-empty-state.md`; O→`SPEC-ui-context-menus.md`;
    E5 兼回填 A 的勘误注记）
 2. 发现缺陷: 复现测试先行（Prove-It）→ 修 → 补锁 → 再验
 3. ~~全部打勾后本清单状态改「已全部验收 <日期>」~~ —— **已兑现 2026-09-27 (A–F)**;
    **G 组勾齐 2026-10-07, 九组全闭**; **J 组勾齐 2026-12-14, 十组全闭**;
    **K 组勾齐 2026-12-14, 十一组全闭**; **L 组勾齐 2026-12-14, 十二组全闭**;
-   **M 组勾齐 2026-12-14, 十三组全闭**; **N 组勾齐 2026-12-15, 十四组全闭** ——
+   **M 组勾齐 2026-12-14, 十三组全闭**; **N 组勾齐 2026-12-15, 十四组全闭**;
+   **O 组勾齐 2026-12-15, 十五组全闭** ——
    文件不删, 账目留痕

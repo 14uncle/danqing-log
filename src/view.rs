@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use danqing::widget::{
-    Button, EmptyState, EventResult, IconKind, MsgQueue, Text, TextInput, Widget,
+    Button, ContextMenu, EmptyState, EventResult, IconKind, MenuItem, MsgQueue, Node, Text,
+    TextInput, Widget,
 };
 use danqing::{
     Color, Constraints, CursorIcon, Edges, Event, Key, LightTheme, MouseButton, NamedKey, Point,
@@ -173,7 +174,7 @@ enum HeaderHit {
     Handle(usize),
     /// 列体 (schema 下标) —— 拖拽换位的潜伏起点。
     Body(usize),
-    /// 「列…」按钮 —— 列管理弹层 (表头右键同发)。
+    /// 「列…」按钮 —— 列管理弹层**唯一入口** (表头右键入口 2026-12-15 用户裁去掉)。
     ColsButton,
     /// 不在表头命中区 (不叫 `None` —— 与 `Option::None` 撞名误读)。
     Miss,
@@ -851,6 +852,51 @@ fn no_match_empty_state() -> EmptyState {
         .bind_theme(|app: &LogApp| app.theme.theme())
 }
 
+/// 行右键菜单 (SPEC-ui-context-menus A): 条目静态 (无 bind_label) ——「夹 / 去
+/// 书签」双态文案 (Q1)。复制值**随信** (槽 Rc 与条目闭包共享, 右键时按唯一
+/// 构造点备好): 弹层内鼠标按下经 `dispatch_popup_event` 直达菜单节点、app 队列
+/// 直送 (命中即拥有)。表格菜单三目 + 分隔线, 原始菜单两项 (无格不出, Q2 宁缺);
+/// 快捷键列不挂 (Q4)。图标 `Copy`×2;「夹 / 去书签」无贴切图标 → 纯文字。
+fn row_menu(
+    table: bool,
+    row_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+    cell_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+) -> ContextMenu {
+    let row_fallback = std::rc::Rc::clone(&row_slot);
+    let mut m = ContextMenu::themed(&LightTheme, Text::new(String::new())).item(
+        MenuItem::new("复制行")
+            .icon(IconKind::Copy)
+            .on_click(move || Msg::CopyToClipboard {
+                source: CopySource::Row,
+                text: row_slot.take().unwrap_or_default(),
+            }),
+    );
+    if table {
+        m = m.item(
+            MenuItem::new("复制单元格值")
+                .icon(IconKind::Copy)
+                .on_click(move || {
+                    // 无格点位 (行号槽/展开区右键) = 三级链 Cell→Row 兜底
+                    // (`copy_source()` 既有语义); 回执按实际来源不撒谎。
+                    if let Some(t) = cell_slot.take() {
+                        Msg::CopyToClipboard {
+                            source: CopySource::Cell,
+                            text: t,
+                        }
+                    } else {
+                        Msg::CopyToClipboard {
+                            source: CopySource::Row,
+                            text: row_fallback.take().unwrap_or_default(),
+                        }
+                    }
+                }),
+        );
+    }
+    m.separator()
+        .item(MenuItem::new("夹 / 去书签").on_click(|| Msg::ToggleBookmark))
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
 pub(crate) struct LogView {
     /// 视口行数探针 (SPEC-bottom-clamp D1): paint 每帧写入可见行数; 生产由 app
     /// 持有并经 [`Self::with_viewport`] 注入 (共享), 独立构造 (测试) 自建一次性。
@@ -865,6 +911,15 @@ pub(crate) struct LogView {
     welcome: EmptyState,
     no_match: EmptyState,
     empty_area: std::cell::Cell<Rect>,
+    /// 行右键菜单 (SPEC-ui-context-menus A, Q2 模式分双菜单: [表格, 原始])。
+    /// `children()` 露出给根派发 —— `paint_popups`/`dispatch_popup_*` 全走
+    /// children 递归, 键盘导航/点外收起零额外接线。
+    row_menus: [Node; 2],
+    /// 行菜单复制值槽 (右键备值、条目点击随信): 弹层内鼠标按下经
+    /// `dispatch_popup_event` **直达菜单节点、app 队列直送** (命中即拥有),
+    /// 复制值只能在右键时按唯一构造点算好塞进槽, 条目闭包点击时取。
+    menu_row_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+    menu_cell_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
     top_row: f64,
     /// 选中的显示行。
     selected: u64,
@@ -1053,6 +1108,9 @@ impl LogView {
     /// 共享视口探针注入 (SPEC-bottom-clamp D1): paint 每帧写入可见行数,
     /// app `max_top()` 据此计算视觉底。零框架改动 —— 全在 UI 线程, Relaxed 足够。
     pub(crate) fn with_viewport(viewport: Arc<AtomicU32>) -> Self {
+        // 行菜单复制值槽: Rc 建一次, 菜单条目闭包与字段各持一份
+        let row_slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let cell_slot = std::rc::Rc::new(std::cell::Cell::new(None));
         Self {
             viewport,
             file: None,
@@ -1061,6 +1119,20 @@ impl LogView {
             welcome: welcome_empty_state(),
             no_match: no_match_empty_state(),
             empty_area: std::cell::Cell::new(Rect::default()),
+            row_menus: [
+                Box::new(row_menu(
+                    true,
+                    std::rc::Rc::clone(&row_slot),
+                    std::rc::Rc::clone(&cell_slot),
+                )),
+                Box::new(row_menu(
+                    false,
+                    std::rc::Rc::clone(&row_slot),
+                    std::rc::Rc::clone(&cell_slot),
+                )),
+            ],
+            menu_row_slot: row_slot,
+            menu_cell_slot: cell_slot,
             top_row: 0.0,
             selected: 0,
             focused: false,
@@ -1590,6 +1662,20 @@ impl LogView {
     /// 同源 (字符串裸值/其余紧凑), **不受列宽截断省略影响**。
     /// 行 parse 失败 / 无该字段 / 子行 / **显示行越界** → None
     /// (不产生选中, 也不复制)。
+    /// 行复制值 (三级链行兜底的**唯一构造点** —— Ctrl+C 链路与行右键菜单两路
+    /// 共用, SPEC-ui-context-menus A): 子行走 `sub_row_text`, 正行走原文。
+    fn row_value(&self, display_row: u64) -> Option<String> {
+        let (line_no, sub_off) = self.line_at(display_row);
+        if sub_off > 0 {
+            self.sub_rows
+                .get(&line_no)
+                .and_then(|v| v.get(sub_off - 1))
+                .map(sub_row_text)
+        } else {
+            Some(self.file.as_ref()?.line_lossy(line_no).into_owned())
+        }
+    }
+
     fn cell_value(&self, row: u64, col_idx: usize) -> Option<String> {
         // 越界行守卫 (2026-09-14 审查 #1): 列表区下方空白处按下时 row 由 y 反算,
         // 可以是任意值, 而 `line_at` 对越界行走 `unwrap_or((0, 0))` 会**塌缩成
@@ -1695,6 +1781,12 @@ impl Widget for LogView {
         // 空态件每帧同步 (bind_theme 颜色流 + 动作钮态)
         self.welcome.sync(state);
         self.no_match.sync(state);
+        // 行菜单同款逐帧同步 (2026-12-15 实机验收回归: `children()` 露出只
+        // 解决根派发, 字段子节点仍要宿主亲手踢 sync/layout —— 否则暗色主题
+        // 不流动、`menu_size` 恒 0 屏上零尺寸画不出来)。
+        for menu in &mut self.row_menus {
+            menu.sync(state);
+        }
         self.top_row = app.cur_top();
         self.selected = app.cur_selected();
         self.status = app.status.clone();
@@ -1799,6 +1891,12 @@ impl Widget for LogView {
             .layout(Constraints::loose(constraints.max()), texts);
         self.no_match
             .layout(Constraints::loose(constraints.max()), texts);
+        // 行菜单布局缓存 (菜单宽/条目行几何只在 ContextMenu::layout 里算 ——
+        // 缺席则 `menu_size` 恒 0/`rows` 空: popup_area 是零尺寸 Rect, 屏上
+        // 画不出来、条目也命中不了。2026-12-15 实机验收回归)。
+        for menu in &mut self.row_menus {
+            menu.layout(Constraints::loose(constraints.max()), texts);
+        }
         constraints.max()
     }
 
@@ -2764,6 +2862,33 @@ impl Widget for LogView {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        // 行菜单 hover 转发 (SPEC-ui-context-menus): CursorMoved 不进弹层优先
+        // 分发 (「移动类事件继续走全树广播」语义), 菜单高亮靠宿主转递; 菜单
+        // 打开时的按下/键盘由 `dispatch_popup_event`/`dispatch_popup_key`
+        // **直达菜单节点** (命中即拥有), 不经此处。
+        if matches!(event, Event::CursorMoved(_) | Event::CursorLeft) {
+            for menu in &mut self.row_menus {
+                menu.event(event, area, msgs);
+            }
+        }
+        // 菜单展开期间屏蔽底层 hover (2026-12-15 验收回归): CursorMoved 走全树
+        // 广播, 指针压在弹层条目上时若继续按屏下坐标算 `hover_row`, 菜单项
+        // 高亮与底下表格行 hover 会同时亮 (两套命中混淆)。菜单开着 = 弹层握有
+        // 点位, 清掉本组件全部 hover 缓存后短路 (菜单自身高亮已由上面的转发更新)。
+        if matches!(event, Event::CursorMoved(_))
+            && self.row_menus.iter().any(|m| m.popup_area().is_some())
+        {
+            self.settings_hover.set(false);
+            self.export_hover.set(false);
+            self.sessions_hover.set(false);
+            self.merge_hover.set(false);
+            self.hover_cols_btn.set(false);
+            self.hover_handle.set(None);
+            self.hover_row.set(u64::MAX);
+            self.hover_bar.set(None);
+            self.hover_expand.set(false);
+            return EventResult::Ignored;
+        }
         // 空态动作钮转发 (SPEC-ui-empty-state N1/N2): 命中几何 = paint 缓存的
         // 列表区 (hit 同源), 只在对应空态活动时转发 (其余事件照常落行区逻辑)。
         let welcome_active = !self.has_file && self.loading_label.is_none();
@@ -2943,25 +3068,35 @@ impl Widget for LogView {
                 button,
                 ..
             } => {
-                // 表头右键 = 开列管理 (D3, 与「列…」按钮同 Msg) —— **必须在左键
-                // 筛选之前** (评审 Critical/深潜 A2: 原先放在 `button != Left`
-                // 提前返回之后, 是永远到不了的死代码, D3 第二入口从未接通)。
-                // 仅表头行; 表头外右键照旧 P29「不冒充左键」(Ignored 放行应用层)。
-                if *button == MouseButton::Right
-                    && self.table_mode()
-                    && (area.origin.y..area.origin.y + HEADER_H).contains(&position.y)
-                {
-                    msgs.push(Box::new(Msg::OpenColMenu));
-                    return EventResult::Consumed;
+                // 行区右键 = 行菜单 (SPEC-ui-context-menus A, 2026-12-13 翻案
+                // P29 行区段): 先选中命中行 (`Msg::Select` 同左键点选, 文本选区
+                // 不触), 备好复制值 (`row_value`/`cell_value` 唯一构造点), 再把
+                // 事件放给行菜单 (ContextMenu 自己锚定光标弹出)。命中判据与左键
+                // 行点选**同一式子** (rel_y + 行数, P20 两判据序不换)。表头行
+                // `rel_y` 为负自然落 Ignored —— 表头右键入口已按用户 2026-12-15
+                // 验收裁决去掉 (列管理只留「列…」按钮); 合并视图不出 (v1 边界:
+                // 源切片/merge bundle 特殊语义另议)。
+                if *button == MouseButton::Right && !self.merge_active && self.has_file {
+                    let rel_y = position.y - area.origin.y - chrome_top;
+                    if (0.0..list_h).contains(&rel_y) && self.row_at(rel_y) < self.display_count() {
+                        let row = self.row_at(rel_y);
+                        msgs.push(Box::new(Msg::Select(row)));
+                        self.menu_row_slot.set(self.row_value(row));
+                        self.menu_cell_slot.set(
+                            self.col_idx_at(*position)
+                                .and_then(|ci| self.cell_value(row, ci)),
+                        );
+                        let idx = if self.table_mode() { 0 } else { 1 };
+                        return self.row_menus[idx].event(event, area, msgs);
+                    }
+                    return EventResult::Ignored;
                 }
                 // 只认左键 (T15/P29): 原先不筛 button, 右键/中键与左键**同效**
-                // (选中行 / 开设置卡)。缺陷不在「右键没有菜单」—— 界面从未暗示
-                // 右键能做什么, 所以右键无反应不违第 3 问; 缺陷在**左键的语义被
-                // 一个没有任何 affordance 承诺的手势触发了**, 那是实打实的误导。
-                //
-                // 返回 `Ignored` 而不是 `Consumed`: 我们确实什么都没做, 不冒充
-                // 「已认领」; 顺带把右键事件留给应用层 —— 将来要加右键菜单
-                // (ROADMAP) 时这里不用再改一次。
+                // (选中行 / 开设置卡)。缺陷在**左键的语义被一个没有任何
+                // affordance 承诺的手势触发了**, 那是实打实的误导。行区右键已由
+                // 行菜单认领 (见上 —— P29 当年「把右键事件留给应用层」预留的
+                // 正是这一手); 其余区返回 `Ignored` 而不是 `Consumed`: 确实什么
+                // 都没做, 不冒充「已认领」。
                 // 附注: 框架的 `set_by_click` 在**任何**按下的都会跑
                 // (`handler.rs:973-977`), 右键也会按位置改焦点 —— 那是框架的
                 // 归属, 不属本项。
@@ -3320,6 +3455,18 @@ impl Widget for LogView {
     }
 
     /// 持焦 = 接入框架焦点剪贴板链路 (Ctrl+C → Event::Copy → selected_text)。
+    /// 行右键菜单露出给根派发 (SPEC-ui-context-menus): `paint_popups` /
+    /// `dispatch_popup_event` / `dispatch_popup_key` 全走 `children()` 递归 ——
+    /// 藏在字段里只要露出即被找到, 键盘导航/点外收起/浮层绘制零额外接线。
+    /// 菜单条目不在焦点链 (框架明示), `hit_area` 默认 None, 零干扰面。
+    fn children(&self) -> &[Node] {
+        &self.row_menus
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        &mut self.row_menus
+    }
+
     /// 持焦后未消费的键经 `App::propagate_unhandled_keys` 回退应用层,
     /// 应用级导航 (j/k/翻页/`/`/b) 不失灵 (danqing T1 opt-in, LogApp 已开启)。
     fn focusable(&self) -> bool {
@@ -3397,17 +3544,7 @@ impl Widget for LogView {
                 let (row, col_idx) = self.selected_cell?;
                 self.cell_value(row, col_idx)
             }
-            CopySource::Row => {
-                let (line_no, sub_off) = self.line_at(self.selected);
-                if sub_off > 0 {
-                    self.sub_rows
-                        .get(&line_no)
-                        .and_then(|v| v.get(sub_off - 1))
-                        .map(sub_row_text)
-                } else {
-                    Some(self.file.as_ref()?.line_lossy(line_no).into_owned())
-                }
-            }
+            CopySource::Row => self.row_value(self.selected),
         }
     }
 }
@@ -3459,7 +3596,7 @@ fn search_placeholder_text(query: &str) -> String {
 /// 复制来源的三级 (T18)。与 [`LogView::copy_source`] 一一对应 ——
 /// `selected_text` 取文本、回执取说明, 两条路读的是同一个判定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CopySource {
+pub(crate) enum CopySource {
     /// 文本选区, 跨 `rows` 个显示行。
     Text { rows: u64 },
     /// 单元格选中 (表格模式)。
@@ -3472,7 +3609,7 @@ enum CopySource {
 ///
 /// 中性色走 M3 的 notice 通道 (与警示色分开); 说「复制了什么」而不只是「已复制」——
 /// 三级来源对用户的含义完全不同 (一段选区 / 一格 / 一整行)。
-fn copy_receipt(src: CopySource) -> String {
+pub(crate) fn copy_receipt(src: CopySource) -> String {
     match src {
         CopySource::Text { rows } => format!("已复制选区 {rows} 行"),
         CopySource::Cell => "已复制单元格".to_string(),
@@ -4853,6 +4990,406 @@ mod tests {
         );
     }
 
+    // ---- context-menus (SPEC-ui-context-menus) ----
+
+    /// 菜单键盘投递 (dispatch_popup_key 同语义): ↑↓/Enter 直达持有者。
+    fn menu_key(view: &mut LogView, idx: usize, key: Key, msgs: &mut MsgQueue) {
+        let area = view.children()[idx].popup_area().expect("菜单须已展开");
+        view.children_mut()[idx].event(
+            &Event::Key {
+                key,
+                pressed: true,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            area,
+            msgs,
+        );
+    }
+
+    fn menu_fixture(content: &[u8], suffix: &str) -> (std::path::PathBuf, LogView) {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-menu-{suffix}-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, content).unwrap();
+        let mut v = LogView::with_viewport(Arc::new(AtomicU32::new(1)));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        (path, v)
+    }
+
+    /// 验收裁改锁 (2026-12-15 用户裁「去掉表头右键入口」): 表头右键不得开
+    /// 列管理、也不得越界弹行菜单 (表头区 rel_y < 0 自然落 Ignored)。A/B:
+    /// 恢复旧表头右键分支即红。
+    #[test]
+    fn header_right_click_opens_no_menu() {
+        use crate::jsonl::{Column, Schema};
+        let (path, mut v) = menu_fixture(b"a,b\n1,2\n", "header");
+        v.mode = ViewMode::Table;
+        v.schema = Some(std::sync::Arc::new(Schema {
+            columns: ["a", "b"]
+                .iter()
+                .map(|n| Column {
+                    name: (*n).to_string(),
+                    width_chars: 4,
+                })
+                .collect(),
+        }));
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let mut msgs = MsgQueue::new();
+        let result = v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(400.0, area.origin.y + 10.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
+            "表头右键入口已去掉: 不得再产 OpenColMenu"
+        );
+        assert!(
+            msgs.is_empty(),
+            "表头右键不得顺带产 Select 等副作用 (只认行区): {msgs:?}"
+        );
+        assert_eq!(result, EventResult::Ignored, "表头右键什么都没做");
+        assert!(
+            v.children()[0].popup_area().is_none() && v.children()[1].popup_area().is_none(),
+            "表头右键不得弹行菜单 (行菜单只认列表区)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 红线锁: 右键不干扰左键手势 —— 只动 `selected` 指针 (Msg::Select), 不造
+    /// 文本选区、不产左键动作; 事后左键点选照常。A/B: 右键误接左键分流即红。
+    #[test]
+    fn right_click_does_not_disturb_left_gestures() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\n", "gestures");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+
+        // 右键行 2: 恰一条 Select(2) + 菜单开; 不造文本选区
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 2.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(2)))),
+            "右键行 2 须选中命中行 (菜单目标 = 右键行)"
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "右键只许产 Select, 产了别的就是左键语义被右键触发 (P29 红线)"
+        );
+        assert!(v.selection.is_none(), "右键不许造文本选区");
+        assert!(
+            v.children()[1].popup_area().is_some(),
+            "行区右键须弹出菜单 (原始模式 = 索引 1 菜单)"
+        );
+
+        // 事后左键点选行 0 照常
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(0)))),
+            "左键点选在右键之后须照常"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 实机回归锁 (2026-12-15 验收): 行菜单必须有可绘几何 —— `LogView::layout`
+    /// 须布局 `row_menus` (`menu_size` / 条目行几何只在 `ContextMenu::layout`
+    /// 里算)。此前冒烟锁只断言 `popup_area().is_some()`, 零尺寸 Rect 照样
+    /// `Some` = 屏上什么都不画、条目点击也命中不了。A/B: 摘掉 LogView::layout
+    /// 里的菜单布局即红。
+    #[test]
+    fn row_menu_popup_has_geometry_and_is_clickable_after_log_view_layout() {
+        let (path, mut v) = menu_fixture(b"line zero\nline one\n", "geometry");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        assert!(
+            popup.size.width > 0.0 && popup.size.height > 0.0,
+            "菜单弹层必须有真实尺寸 (布局缺席时 menu_size 恒 0 = 屏上画不出来): {popup:?}"
+        );
+        // 首条「复制行」可点命中 (行 0 顶 = 弹层顶, 行高 36)
+        let click = Point::new(popup.origin.x + 20.0, popup.origin.y + 10.0);
+        let mut msgs = MsgQueue::new();
+        v.children_mut()[1].event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: click,
+            },
+            popup,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Row, text }) if text == "line zero"
+            )),
+            "菜单首条须可命中并产出既有复制消息"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 双主题回归锁: 行菜单颜色随 `LogApp` 主题流动 (`bind_theme` + LogView::sync
+    /// 转发到菜单子节点)。A/B: 摘 sync 转发或摘 bind_theme 即红 (暗色下仍出浅色底)。
+    #[test]
+    fn row_menu_follows_app_theme() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-menu-theme-{}.log", std::process::id()));
+        std::fs::write(&path, b"line zero\n").unwrap();
+        let mut app = crate::LogApp::new_empty();
+        app.file = Arc::new(LogFile::open(&path).unwrap());
+        app.has_file = true;
+        app.theme = crate::config::AppTheme::Dark;
+        let mut v = LogView::with_viewport(Arc::new(AtomicU32::new(1)));
+        v.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.children()[1].paint_popup(popup, &mut rects, &mut texts);
+        assert!(
+            paints_color_at(&rects, app.theme.theme().background(), |_| true),
+            "暗色主题下行菜单底须用暗色 background (bind_theme + sync 同达)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 实机回归锁 (2026-12-15 验收): 右键菜单展开时 CursorMoved 只喂菜单
+    /// hover, 不得同时按屏下坐标点亮表格行 hover (两套 hover 同时亮 = 命中
+    /// 混淆)。菜单收到 hover 仍须生效 (Enter 激活被高亮条目)。A/B: 摘掉
+    /// 展开期 hover 短路即红 (`hover_row` 变成 1)。
+    #[test]
+    fn open_row_menu_suppresses_underlying_row_hover() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\nline 3\n", "hover-mask");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        // 移到菜单第二项 (屏下对应表格行 1): 弹层内 hover 高亮照常, 底层行 hover 必须静默
+        let over_menu = Point::new(
+            popup.origin.x + 20.0,
+            popup.origin.y + popup.size.height - 10.0,
+        );
+        let mut msgs = MsgQueue::new();
+        v.event(&Event::CursorMoved(over_menu), area, &mut msgs);
+        assert_eq!(
+            v.hover_row.get(),
+            u64::MAX,
+            "菜单展开期间底层表格行 hover 不得被同时点亮"
+        );
+        // 菜单自身 hover 仍生效: Enter 激活被高亮项 (第二项 = 夹/去书签)
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleBookmark))),
+            "菜单内 hover 高亮须照常, Enter 激活应产出 ToggleBookmark"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 镜像锁: 行菜单复制条目随信的值 = 既有构造点产物逐字节
+    /// (`row_value`/`cell_value`), 且目标 = 右键行。A/B: 备值换手搓即红。
+    #[test]
+    fn row_menu_copy_items_carry_same_values() {
+        let (path, mut v) = menu_fixture(b"line zero\nline one\n", "copy");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 1.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        // 备值 = 唯一构造点产物 (逐字节)
+        let want = v.row_value(1).expect("行 1 有值");
+        assert_eq!(
+            v.menu_row_slot.take(),
+            Some(want.clone()),
+            "右键备值必须是 row_value() 原产物"
+        );
+        v.menu_row_slot.set(Some(want.clone())); // 归还 (take 走了)
+        // 点「复制行」(原始菜单条目 0: 键盘 ↑↓/Enter 同路, 免像素几何)
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Row, text }) if *text == want
+            )),
+            "「复制行」须随信 row_value() 原产物 (含来源 Row)"
+        );
+
+        // 表格模式格腿: 右键格 → 「复制单元格值」随信 cell_value() 原产物
+        use crate::jsonl::{Column, Schema};
+        let (path2, mut vt) = menu_fixture(b"{\"a\":\"x\",\"b\":\"y\"}\n", "copycell");
+        vt.mode = ViewMode::Table;
+        vt.schema = Some(std::sync::Arc::new(Schema {
+            columns: ["a", "b"]
+                .iter()
+                .map(|n| Column {
+                    name: (*n).to_string(),
+                    width_chars: 4,
+                })
+                .collect(),
+        }));
+        let chrome_top = vt.chrome_top();
+        let mut texts = TextBatch::new();
+        vt.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        vt.paint(area, &mut rects, &mut texts); // col_spans 随 paint 填缓存
+        // 命中点取列区间中点 (与 col_spans 同口径, 免猜列宽)
+        let (cx, hit_y) = {
+            let spans = vt.col_spans.borrow();
+            let (x0, x1, _) = spans.first().expect("paint 须填列区间缓存");
+            ((x0 + x1) / 2.0, area.origin.y + chrome_top + 4.0)
+        };
+        let mut msgs = MsgQueue::new();
+        vt.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(cx, hit_y),
+            },
+            area,
+            &mut msgs,
+        );
+        let cell = vt
+            .col_idx_at(Point::new(cx, hit_y))
+            .and_then(|ci| vt.cell_value(0, ci))
+            .expect("右键点位须命中某格");
+        assert_eq!(
+            vt.menu_cell_slot.take(),
+            Some(cell.clone()),
+            "格备值必须是 cell_value() 原产物"
+        );
+        vt.menu_cell_slot.set(Some(cell.clone()));
+        // 表格菜单条目: 复制行 / 复制单元格值 / —— / 夹·去书签 → ↓↓ 到第二目
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut vt, 0, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut vt, 0, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut vt, 0, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Cell, text }) if *text == cell
+            )),
+            "「复制单元格值」须随信 cell_value() 原产物 (含来源 Cell)"
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&path2).ok();
+    }
+
+    /// 镜像锁: 「夹 / 去书签」目标 = 右键行 (Select 先行), 且走既有
+    /// `Msg::ToggleBookmark` (`b` 键同路)。A/B: 不选中即红。
+    #[test]
+    fn row_menu_bookmark_targets_right_clicked_row() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\n", "mark");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 2.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(2)))),
+            "前置: 右键行 2 先选中"
+        );
+        // 原始菜单条目: 复制行 / —— / 夹·去书签 → ↓↓ 到第三目, Enter
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleBookmark))),
+            "「夹 / 去书签」须走既有 Msg::ToggleBookmark (b 键同路)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     /// review 并补锁 (五轴#8/红队#9): spec 判据 1 的**真画一遍**腿 —— 跟随态
     /// `top = count − 可见行` 时, 列表区被内容填满: 槽 0 起连续画到文件末行、
     /// 无内部空槽、槽数 ≥ 可见行下取整 (视口无下方留白)。
@@ -5575,6 +6112,12 @@ mod tests {
     /// 判据取**消息队列**而不是返回值: 返回值是 `Ignored` 也可能是「照样发了消息
     /// 然后说没做」, 只测返回值会放过那种形态 (M3 那批同款教训)。
     /// 底栏 ⚙ 的命中矩形由 paint 缓存, 所以必须先画一遍它才是真的。
+    ///
+    /// **判据改判 (2026-12-13 翻案 + SPEC-ui-context-menus)**: 行区右键现在是
+    /// 行菜单入口, 「选中命中行」是菜单目标语义 (explorer 惯例; 精确面 =
+    /// `right_click_does_not_disturb_left_gestures`: 只产 Select + 开菜单)。
+    /// 本锁保全的是 P29 另一半: 右键不许开设置卡、不许做 Select 之外的左键
+    /// 动作; 中键原判据一字不动。
     #[test]
     fn right_and_middle_buttons_do_not_act_like_the_left_one() {
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
@@ -5590,8 +6133,18 @@ mod tests {
             let gear = v.settings_btn_rect.get();
             let gear_point = Point::new(gear.origin.x + 2.0, gear.origin.y + 2.0);
 
-            let on_row = press_at(&mut v, area, button, row_point);
-            assert!(!acted_like_left(&on_row), "{name} 点行不得选中该行");
+            if button == MouseButton::Right {
+                let on_row = press_at(&mut v, area, button, row_point);
+                assert!(
+                    !on_row
+                        .iter()
+                        .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenSettings))),
+                    "右键点行不得开设置卡 (P29 余留半边)"
+                );
+            } else {
+                let on_row = press_at(&mut v, area, button, row_point);
+                assert!(!acted_like_left(&on_row), "{name} 点行不得选中该行");
+            }
             let on_gear = press_at(&mut v, area, button, gear_point);
             assert!(!acted_like_left(&on_gear), "{name} 点底栏 ⚙ 不得开设置卡");
 
@@ -7694,11 +8247,11 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// 评审 Critical/深潜 A2: 表头右键开列管理 (D3 第二入口) ——
-    /// 原先 `button != Left` 提前返回把右键分支变成死代码。中键不冒充;
-    /// 表头外右键照旧无动作 (P29 不破)。
+    /// 表头右键入口 2026-12-15 验收裁去掉 (原评测 Critical/深潜 A2 接通过的 D3
+    /// 第二入口): 表头右键不再开列管理; 列管理只留「列…」按钮 (左键) 这一入口;
+    /// 中键不冒充; 行区右键只弹行菜单、不开列管理。
     #[test]
-    fn header_right_click_opens_col_menu() {
+    fn header_right_click_opens_nothing_and_cols_button_is_sole_entry() {
         let (mut v, path) = cell_fixture("hdr-rc");
         v.columns = ColumnConfig::from_schema(&["level".to_string(), "msg".to_string()]);
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
@@ -7709,9 +8262,10 @@ mod tests {
         let body = Point::new((h0.x0 + h0.x1) / 2.0, HEADER_H / 2.0);
         let msgs = press_at(&mut v, area, MouseButton::Right, body);
         assert!(
-            msgs.iter()
+            !msgs
+                .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
-            "表头右键须发 OpenColMenu"
+            "表头右键入口已去掉: 不得开列管理"
         );
         let msgs = press_at(&mut v, area, MouseButton::Middle, body);
         assert!(
@@ -7719,6 +8273,18 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
             "中键不冒充右键"
+        );
+        // 「列…」按钮仍是 (唯一) 列管理入口
+        let rb = v.cols_btn_rect.get();
+        let btn = Point::new(
+            rb.origin.x + rb.size.width / 2.0,
+            rb.origin.y + rb.size.height / 2.0,
+        );
+        let msgs = press_at(&mut v, area, MouseButton::Left, btn);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
+            "「列…」按钮左键须照旧发 OpenColMenu"
         );
         let msgs = press_at(
             &mut v,
@@ -7730,7 +8296,7 @@ mod tests {
             !msgs
                 .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
-            "表头外右键不开列管理"
+            "行区右键只弹行菜单, 不开列管理"
         );
         std::fs::remove_file(&path).ok();
     }

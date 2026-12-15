@@ -614,7 +614,8 @@ pub(crate) enum Msg {
     /// 表头拖拽换位落点：`name` 移到 `before` 之前 (`None` = 排尾;
     /// `before == name` = 落点即原位无操作)。
     ColumnMoveBefore(String, Option<String>),
-    /// 表头「列…」按钮 / 表头右键：开列管理弹层 (与导出菜单互斥，D3)。
+    /// 表头「列…」按钮（唯一入口；表头右键入口 2026-12-15 验收裁去掉）：
+    /// 开列管理弹层 (与导出菜单互斥，D3)。
     OpenColMenu,
     /// 关列管理弹层 (scrim 点击 / Esc)。
     CloseColMenu,
@@ -649,6 +650,14 @@ pub(crate) enum Msg {
     /// 「打开文件…」空态动作钮 (SPEC-ui-empty-state N1): 镜像 Ctrl+O 同路 ——
     /// 对话框在臂内开 (`PickMergeSource` 模式), 出口仍是 `OpenFile`。
     PickLogFile,
+    /// 行右键菜单「夹 / 去书签」(SPEC-ui-context-menus A): `b` 键同路。
+    ToggleBookmark,
+    /// 行右键菜单复制 (SPEC-ui-context-menus A): 值已在右键时按唯一构造点备好
+    /// 随信 —— 臂只做写盘 + 回执 (与 Ctrl+C 链路同文案, 不重算不改语义)。
+    CopyToClipboard {
+        source: crate::view::CopySource,
+        text: String,
+    },
     /// 底栏「合并…」/ `Ctrl+M` (SPEC-v1x-merge-timeline D6): **门控点位 = 入口**
     /// (免费态弹升级对话框) → 开合并源管理弹层 (弹层族第七员)。
     OpenMergeMenu,
@@ -1630,6 +1639,24 @@ impl App for LogApp {
                 if let Some(p) = rfd::FileDialog::new().set_title("选择日志文件").pick_file()
                 {
                     self.update(Msg::OpenFile(p));
+                }
+            }
+            Msg::ToggleBookmark => self.toggle_bookmark(),
+            Msg::CopyToClipboard { source, text } => {
+                // 行右键菜单复制 (SPEC-ui-context-menus A): 值已在右键时按唯一
+                // 构造点 (`row_value`/`cell_value`) 备好随信 —— 本臂只做写盘 +
+                // 回执 (回执与 Ctrl+C 链路同一 `copy_receipt`)。
+                if text.is_empty() {
+                    self.set_notice("没有可复制的内容".into(), NoticeKind::Warn);
+                } else {
+                    let written = danqing::clipboard::SystemClipSource::new().is_ok_and(|mut c| {
+                        danqing::clipboard::copy_text_verified(&mut c, &text, 3).is_ok()
+                    });
+                    if written {
+                        self.set_notice(crate::view::copy_receipt(source), NoticeKind::Info);
+                    } else {
+                        self.set_notice("复制失败 (剪贴板不可写)".into(), NoticeKind::Warn);
+                    }
                 }
             }
             Msg::OpenFile(path) => {
