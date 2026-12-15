@@ -2269,12 +2269,14 @@ mod tests {
         );
     }
 
-    /// SPEC-ui-theme-segmented 验收补锁: 主题分段高 30, 选中填充高 26 —— 比侧栏
-    /// 开关轨道 (20) 略高一档且留足内边距 (2026-12-15 用户实机反馈: 36 太大 /
-    /// 24 太紧, 对照参考图定 30)。
+    /// SPEC-ui-theme-segmented 验收补锁: 主题分段高钉死 30、选中填充高 26 ——
+    /// 验收定稿尺寸 (36 太大 / 24 太紧 → 对照参考图定 30, 选中填充 26 与侧栏开关
+    /// 轨道 20 比例协调)。框架 `Switch::TRACK_HEIGHT` 是私有常量, 本锁无法直接
+    /// 断言与它的关系, 故只钉产品侧 literal 尺寸; 若框架开关轨道改高, 需人工复核
+    /// 此常量是否仍协调。
     /// A/B: 去掉 `.height(THEME_SEGMENT_HEIGHT)` → 默认 36 精确红。
     #[test]
-    fn theme_selector_height_coordinates_with_switch() {
+    fn theme_selector_height_is_pinned_to_30() {
         use danqing::theme::LightTheme;
         let app = crate::LogApp::new_empty();
         let mut sc = theme_selector();
@@ -2283,9 +2285,8 @@ mod tests {
         let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
         assert_eq!(
             size.height, THEME_SEGMENT_HEIGHT,
-            "主题分段高须为协调后的 30 (36 太大 / 24 太紧)"
+            "主题分段高须钉在验收定稿 30 (36 太大 / 24 太紧)"
         );
-        assert_eq!(THEME_SEGMENT_HEIGHT, 30.0);
 
         // 选中填充: 内缩 2px × 2 后高 26 —— 15px 字号上下有呼吸空间。
         let mut rects = RectBatch::new();

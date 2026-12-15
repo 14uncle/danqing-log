@@ -93,13 +93,14 @@
 3. **旧文字清扫**：`main.rs` Msg 注释/模态门禁说明改「主题分段」，删「卡内下拉展开按 Esc 先收下拉」过期说明（现常显内联控件无弹层中间态）；`settings.rs` `histogram_switch` 引用更正；`tests.rs` 模态门禁说明与键样例行名改「分段导航」。
 4. **新锁 4 条全 A/B 精确红在案**：
    - `theme_selector_emits_select_theme_for_both_segments`：摘 `.on_change(Msg::SelectTheme)` → 点「深色」产 `[]` 而非 `[1]`；
-   - `theme_selector_active_and_colors_follow_app_theme`：摘 `.bind_theme` → 「暗色下须画暗色 accent 选中段」红；摘 `.bind` → 「暗色应选中第二段」红（选中段 x=2.0 落第一段，width 108）；
+   - `theme_selector_active_and_colors_follow_app_theme`：摘 `.bind_theme` → 「暗色下须画暗色 accent 选中段」红；摘 `.bind` → 「暗色应选中第二段」红（选中段 x=2.0 落第一段，total_w=108）；
    - `theme_selector_fits_general_content_row`：临时撑宽 400 → 自然宽 552 > 312 红；
    - `select_theme_msg_still_persists_config_mode_format`：摘 `self.save_config()` → config.toml NotFound 红。
-5. **三件套**：**589 绿**（186 lib + 389 main + 11 genlog + 3 keygen；基线 585 + 4 新锁）/ clippy 0 / fmt 过。改动面 = `settings.rs` + `main.rs`/`tests.rs`（注释清扫）+ 文档；`config.rs` 零改动。
+5. **三件套**：**589 绿**（186 lib + 389 main + 11 genlog + 3 keygen；基线 585 + 4 新锁）/ clippy 0 / fmt 过。改动面 = `settings.rs` + `main.rs`/`tests.rs`/`config.rs`（注释清扫）+ 文档；`config.rs` 零逻辑改动。
 6. **review（五轴）**：**APPROVE，零 Critical / 零 Required**。FYI×2：自然宽 152 vs 旧 120 观感差交 P5；锁 3 的整页高度断言与既有 `panel_contents_fit_fixed_height` 有重叠（保留双保险）。
 7. **code-simplify**：`theme_selector`/`theme_row` 拆分即为锁可测点，无进一步可删分支；判收口（行为零变化）。
-8. **验收中缺陷修复（2026-12-15 用户实机反馈）**：「主题切换 widget 和 switch 大小不协调」—— 框架 `SegmentedControl` 默认高取 `theme.control_height()` = 36，而同页「显示级别侧栏」的 `Switch` 轨道仅 20px，并排体量悬殊。先修 24 → 用户复验「太紧了，参考对照图」→ 定 **30**：`theme_selector` 固定 `.height(THEME_SEGMENT_HEIGHT)` = 30（选中填充内缩 2px×2 后高 26，比开关 20 略高一档且留足上下呼吸空间），不动框架。补锁 `theme_selector_height_coordinates_with_switch`（A/B：摘 `.height` → 36 ≠ 30 精确红）；实测 **590 绿**（+1 锁）。
+8. **验收中缺陷修复（2026-12-15 用户实机反馈）**：「主题切换 widget 和 switch 大小不协调」—— 框架 `SegmentedControl` 默认高取 `theme.control_height()` = 36，而同页「显示级别侧栏」的 `Switch` 轨道仅 20px，并排体量悬殊。先修 24 → 用户复验「太紧了，参考对照图」→ 定 **30**：`theme_selector` 固定 `.height(THEME_SEGMENT_HEIGHT)` = 30（选中填充内缩 2px×2 后高 26，比开关 20 略高一档且留足上下呼吸空间），不动框架。补锁 `theme_selector_height_is_pinned_to_30`（A/B：摘 `.height` → 36 ≠ 30 精确红）；实测 **590 绿**（+1 锁）。
+9. **提交后 review 复核（2026-12-15，双路）**：Required 1 条 = `config.rs` `AppTheme::{index,from_index,options}` 三处文档注释仍写「Dropdown 用」（清旧文字复发，已改为「主题分段」现行措辞）；Optional/Nit 同轮清：验收补锁更名 `theme_selector_height_is_pinned_to_30` 并在注释写明框架 `Switch::TRACK_HEIGHT` 私有、本锁只钉 literal 尺寸（改动文档此前的 `width 108` 笔误为 `total_w=108`），去重复常量断言。复验 590 绿 / clippy 0 / fmt 过。
 
 ## 人工验收（2026-12-15 用户实机，双主题）—— ✅ 全过
 
