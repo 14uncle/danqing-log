@@ -49,13 +49,13 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** `view.rs`：表头 `列…` 改 `Columns` 12px + 4px + 文本，hover 底/pressed 底/手型/release 触发 `OpenColMenu`；列宽手柄 hover 给 `EwResize`（拖拽中保持）。`Bar` 的 `字段…` 改 `Filter` 12px + 4px + 文本，`fields_reserved`/命中同源，hover/pressed 底 + `Bar::cursor_icon` Pointer + release 触发 `OpenPicker`。展开标识退役 `GLYPH_COLLAPSED`/`GLYPH_EXPANDED`/`EXPAND_FONT_SIZE`，改 `ChevronRight`（折叠）/ `ChevronDown`（展开）14px 居中于 `EXPAND_W` 区，颜色常态 primary / hover accent / pressed `accent.lerp(text_primary, 0.18)`，press 锚点 + release-inside 发 `ToggleExpand`（不可展开行发 `Notice("本行无嵌套可展", Warn)`），手型。TDD 先红后绿。
 
 **Acceptance：**
-- [ ] 列… paint 产 `Columns` 掩码；hover/pressed 底绘制；press-only 不发 `OpenColMenu`、release-inside 发、右键不发；Pointer；列名/按钮不重叠
-- [ ] 字段… paint 产 `Filter` 掩码；`fields_reserved` 计入图标+间距且输入区宽度同源；press-only 不发 `OpenPicker`、release-inside 发；Pointer；`CursorLeft` 复位
-- [ ] 展开标识两态掩码锁（ChevronRight/ChevronDown），展开列不再产 ASCII `+`/`-` 文本字形；hover/pressed 颜色锁；可展开行 release-inside 发 `ToggleExpand`，不可展开行 release-inside 发 `Notice` 且不发 `ToggleExpand`；`CursorLeft` 复位；Pointer；键盘 `←/→` 展开零回退
-- [ ] 手柄 hover `cursor_icon()` = `EwResize`（列拖拽中同样保持）；既有权重（手柄 > 列… > 表头体）零回退
-- [ ] 测试红→绿记录；三件套绿
+- [x] 列… paint 产 `Columns` 掩码；hover/pressed 底绘制；press-only 不发 `OpenColMenu`、release-inside 发、右键不发；Pointer；列名/按钮不重叠
+- [x] 字段… paint 产 `Filter` 掩码；`fields_reserved` 计入图标+间距且输入区宽度同源；press-only 不发 `OpenPicker`、release-inside 发；Pointer；`CursorLeft` 复位
+- [x] 展开标识两态掩码锁（ChevronRight/ChevronDown），展开列不再产 ASCII `+`/`-` 文本字形；hover/pressed 颜色锁；可展开行 release-inside 发 `ToggleExpand`，不可展开行 release-inside 发 `Notice` 且不发 `ToggleExpand`；`CursorLeft` 复位；Pointer；键盘 `←/→` 展开零回退
+- [x] 手柄 hover `cursor_icon()` = `EwResize`（列拖拽中同样保持）；既有权重（手柄 > 列… > 表头体）零回退
+- [x] 测试红→绿记录（红灯：`pressed_cols_btn`/`pressed_expand`/`fields_pressed`/`expand_icon_kind`/`expand_icon_rect` 缺失编译红；绿：新增 2 测全过、全量 596 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；列… Columns + 字段… Filter + 展开标识 ChevronRight/Down 14px；三态底 + release 触发 + 手型/EwResize；旧 ASCII 守卫改写为图标掩码锁）
 **Verification：** `cargo test view::tests` + `cargo test`
 **Dependencies：** T1
 **Files：** `src/view.rs`

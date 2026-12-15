@@ -19,6 +19,11 @@ pub(crate) fn pressed_bg(th: &impl Theme) -> Color {
     Color::rgba(t.r, t.g, t.b, 0.18)
 }
 
+/// 在已有 hover 底上再压一档：向主文字色插值 18%（浅色更深、暗色更亮，两主题均可辨）。
+pub(crate) fn pressed_over(hover_fill: Color, th: &impl Theme) -> Color {
+    hover_fill.lerp(th.text_primary(), 0.18)
+}
+
 /// 在 `rect` 内绘制一枚 `IconKind` 掩码（边长取 `rect` 较短边）。
 pub(crate) fn paint_icon(
     rects: &mut RectBatch,
