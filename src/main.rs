@@ -40,6 +40,7 @@ mod sidebar;
 mod store_license;
 mod toast;
 mod tray;
+mod ui_kit;
 mod view;
 
 use std::path::{Path, PathBuf};

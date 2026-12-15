@@ -29,14 +29,14 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** 新增 `src/ui_kit.rs`（`paint_icon` / `hover_bg` / `pressed_bg` / `pressed_over` 单点）；`src/view.rs` 底栏四入口（`合并…`→`Merge`、`会话`→`Save`、`导出…`→`Download`/作业态 `Stop`、`设置`→`Settings` 替换 `⚙`）图标 12px + 4px + 文字；命中宽/goal 几何含 icon+gap；hover 底 `hover_bg` + 文字 primary、pressed 底 `pressed_bg` + 文字 accent；左键 press 锚点、release-inside 发既有 Msg、拖出/离窗复位；`cursor_icon()` hover/pressed Pointer；更新角标锚点仍贴文字右缘。TDD 先红后绿。
 
 **Acceptance：**
-- [ ] 底栏四入口 paint 产对应掩码（`TextBatch::icon_mask_ids` 与 `Icon::paint` 参考比对：Merge/Save/Download/Stop/Settings）；设置标签不再有 `⚙` 字符
-- [ ] 导出作业态图标切 `Stop`（`export_running` sync 字段）
-- [ ] hover 底 `hover_bg` / pressed 底 `pressed_bg` 实测绘制且互不相同；图标/文字色随态切
-- [ ] press-only / 拖出不发消息；release-inside 发 `OpenSettings` / `ExportEntryClicked` / `OpenSessionMenu` / `OpenMergeMenu`；右/中键不冒充
-- [ ] `cursor_icon()` hover/pressed → Pointer；四入口不重叠、位置计数让位不重叠
-- [ ] 测试红→绿记录；三件套绿
+- [x] 底栏四入口 paint 产对应掩码（`TextBatch::icon_mask_ids` 与 `Icon::paint` 参考比对：Merge/Save/Download/Stop/Settings）；设置标签不再有 `⚙` 字符
+- [x] 导出作业态图标切 `Stop`（`export_running` sync 字段）
+- [x] hover 底 `hover_bg` / pressed 底 `pressed_bg` 实测绘制且互不相同；图标/文字色随态切
+- [x] press-only / 拖出不发消息；release-inside 发 `OpenSettings` / `ExportEntryClicked` / `OpenSessionMenu` / `OpenMergeMenu`；右/中键不冒充
+- [x] `cursor_icon()` hover/pressed → Pointer；四入口不重叠、位置计数让位不重叠
+- [x] 测试红→绿记录（红灯：`BottomEntry`/`export_running`/`bottom_pressed` 缺失编译红；绿：新增 4 测全过、全量 594 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；`src/ui_kit.rs` 新建 + 底栏四入口图标 12px/三态底/手型/release 触发；4 条既有 press-only 测试同步 press+release）
 **Verification：** `cargo test view::tests` + `cargo test`
 **Dependencies：** T0
 **Files：** `src/ui_kit.rs`（新）、`src/main.rs`（`mod ui_kit`）、`src/view.rs`
