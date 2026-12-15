@@ -20,7 +20,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 ## Task List
 
 ### Phase 1: 基础与底栏
-- [ ] T0 依赖钉 rev + 基线（`cargo update -p danqing` 钉 `bb24885f`；三件套记录基线）
+- [x] T0 依赖钉 rev + 基线（`cargo update -p danqing` 钉 `bb24885f`；三件套记录基线）
 - [ ] T1 反馈 helper（`src/ui_kit.rs`）+ 底栏四入口图标/三态/手型/release 触发（`src/view.rs`）
 
 ### Checkpoint A

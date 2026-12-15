@@ -12,11 +12,11 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** danqing-log 当前 `Cargo.lock` 钉 danqing `6c46c7e`；`cargo update -p danqing` 钉已 push 的 `bb24885f`（68 枚掩码 + 公开 `Icon`/`IconKind`）；跑三件套记录基线。
 
 **Acceptance：**
-- [ ] `Cargo.lock` 钉 `git+https://github.com/14uncle/danqing#bb24885fb95677c42e4c2c771f4ca33ed318d381`；`Cargo.toml` 不动；无 `.cargo/config.toml` patch
-- [ ] 基线三件套结果记录（fmt check / clippy 0 / test 通过数）
-- [ ] 工作树干净、只含本任务 `Cargo.lock` 改动
+- [x] `Cargo.lock` 钉 `git+https://github.com/14uncle/danqing#bb24885fb95677c42e4c2c771f4ca33ed318d381`；`Cargo.toml` 不动；无 `.cargo/config.toml` patch
+- [x] 基线三件套结果记录（fmt check 过 / clippy 0 / test 590 passed：186 lib + 390 main + 11 genlog + 3 keygen）
+- [x] 工作树干净、只含本任务 `Cargo.lock` 改动
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；`cargo update -p danqing --offline` 钉 `bb24885f`；基线 590 绿）
 **Verification：** `cargo update -p danqing`；`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` + `cargo test`
 **Dependencies：** 无
 **Files：** `Cargo.lock`
