@@ -28,7 +28,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 
 ### Phase 2: 表格区与侧栏
 - [x] T2 表头 `列…` + 过滤栏 `字段…` + 展开标识 chevron（`src/view.rs`）
-- [ ] T3 分析面板动作行图标/pressed/Pointer（`src/analysis_panel.rs`）
+- [x] T3 分析面板动作行图标/pressed/Pointer（`src/analysis_panel.rs`）
 - [ ] T4 RowList + 直方图 pressed/Pointer/release（`src/pick_list.rs`、`src/histogram.rs`）
 
 ### Checkpoint B

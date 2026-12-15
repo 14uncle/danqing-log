@@ -28,12 +28,11 @@ pub(crate) fn pressed_over(hover_fill: Color, th: &impl Theme) -> Color {
 pub(crate) fn paint_icon(
     rects: &mut RectBatch,
     texts: &mut TextBatch,
-    th: &impl Theme,
     kind: IconKind,
     rect: Rect,
     color: Color,
 ) {
-    let icon = Icon::themed(th, kind)
+    let icon = Icon::new(kind)
         .size(rect.size.width.min(rect.size.height))
         .color(color);
     icon.paint(rect, rects, texts);

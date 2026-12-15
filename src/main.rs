@@ -598,7 +598,7 @@ pub(crate) enum Msg {
     UpgradePurchase,
     /// 点分析面板的字段行：分析该字段 (门控点位，D5)。
     AnalyzeField(usize),
-    /// 结果视图「← 换个字段」: 清结果回选择器。
+    /// 结果视图「换个字段」: 清结果回选择器。
     AnalysisBack,
     /// 底栏「导出…」/ `Ctrl+E` (SPEC-v1x-export D7): 作业态点 = 取消;
     /// 否则门控 (免费态弹升级提示，**保存对话框之前**) → 开格式菜单。

@@ -68,13 +68,13 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** `analysis_panel.rs`：结果动作行图标化（`ArrowLeft` + 「换个字段」/ `Retry` + 「重跑」，退役 `←`/`↻` 字符）；动作行 hover 底 `hover_bg` + pressed 底 `pressed_bg` + accent 图标文字；选择器行 hover accent 填充保持、新增 pressed 填充 `accent.lerp(text_primary, 0.18)` + `accent_ink`；`CursorLeft` 清 pressed；`cursor_icon()` Pointer；release-inside 语义保持。TDD 先红后绿。
 
 **Acceptance：**
-- [ ] 动作行 paint 产 `ArrowLeft` / `Retry` 掩码；显示文本不含 `←`/`↻`
-- [ ] 动作行 hover/pressed 底色断言；picker 行 pressed 填充≠hover 填充且用 `accent_ink`；press-only 不发、release-inside 发 `AnalysisBack`/`AnalyzeField`；拖出取消保持
-- [ ] `CursorLeft` 清 hover+pressed；`cursor_icon()` hover/pressed Pointer；不可点行无反馈
-- [ ] 既有高度预算/空态/布局测试零回退
-- [ ] 测试红→绿记录；三件套绿
+- [x] 动作行 paint 产 `ArrowLeft` / `Retry` 掩码；显示文本不含 `←`/`↻`
+- [x] 动作行 hover/pressed 底色断言；picker 行 pressed 填充≠hover 填充且用 `accent_ink`；press-only 不发、release-inside 发 `AnalysisBack`/`AnalyzeField`；拖出取消保持
+- [x] `CursorLeft` 清 hover+pressed；`cursor_icon()` hover/pressed Pointer；不可点行无反馈
+- [x] 既有高度预算/空态/布局测试零回退
+- [x] 测试红→绿记录（红灯：`accent_pressed`/`hover_bg`/`pressed_bg`/`ACTION_*` 缺失编译红；绿：analysis_panel 13 测全过、全量 599 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；动作行 ArrowLeft/Retry + hover/pressed 底；picker 行 pressed 填充；CursorLeft 清 pressed；Pointer；`ui_kit::paint_icon` 去 theme 参数收口）
 **Verification：** `cargo test analysis_panel` + `cargo test`
 **Dependencies：** T1
 **Files：** `src/analysis_panel.rs`

@@ -167,7 +167,6 @@ fn paint_entry(
     crate::ui_kit::paint_icon(
         rects,
         texts,
-        th,
         kind,
         Rect::from_xywh(x, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
         color,
@@ -2191,7 +2190,6 @@ impl Widget for LogView {
             crate::ui_kit::paint_icon(
                 rects,
                 texts,
-                &th,
                 IconKind::Columns,
                 Rect::from_xywh(btn_x, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
                 btn_color,
@@ -2688,7 +2686,6 @@ impl Widget for LogView {
                         crate::ui_kit::paint_icon(
                             rects,
                             texts,
-                            &th,
                             expand_icon_kind(expanded_here),
                             expand_icon_rect(area, y),
                             color,
@@ -4225,7 +4222,6 @@ impl Widget for Bar {
             crate::ui_kit::paint_icon(
                 rects,
                 texts,
-                &th,
                 IconKind::Filter,
                 Rect::from_xywh(bx, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
                 color,

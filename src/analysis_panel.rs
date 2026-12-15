@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use danqing::widget::{EmptyState, EventResult, MsgQueue, Node, Widget};
+use danqing::widget::{EmptyState, EventResult, IconKind, MsgQueue, Node, Widget};
 use danqing::{
     Color, Constraints, Event, LightTheme, Point, Rect, RectBatch, Size, TextBatch, Theme,
 };
@@ -26,10 +26,15 @@ use crate::histogram::{HIST_WIDTH, LABEL_SIZE, PAD_X, PAD_Y, ROW_H, bar_fraction
 use crate::{LogApp, Msg};
 use danqing_log::analysis::{Analysis, AnalysisResult};
 
-/// 结果视图顶部两行 (「← 换字段」/「↻ 重跑」) 的行号 —— 命中测试与 paint
-/// 共用, 同规则同常量。
+/// 结果视图顶部两行（「换字段」/「重跑」）的行号 —— 命中测试与 paint 共用。
 const ROW_BACK: usize = 0;
 const ROW_RERUN: usize = 1;
+/// 结果态动作行图标边长与图文间距。
+const ACTION_ICON_SIZE: f32 = 12.0;
+const ACTION_ICON_GAP: f32 = 4.0;
+/// 动作行标签（图标代替旧 `←` / `↻` 字符）。
+const ACTION_BACK_LABEL: &str = "换个字段";
+const ACTION_RERUN_LABEL: &str = "重跑";
 
 /// 选择器态字段行上限 (评审 R6): 无上限时 30-50 列的宽 schema 把直方图挤到
 /// 零高、底部字段不可达。超上限的列不进面板 (仍可走字段过滤语法查询) ——
@@ -95,6 +100,11 @@ pub(crate) struct AnalysisPanel {
     accent: Color,
     /// accent 底前景墨色 (`Theme::on_accent`, icon-adoption)。
     accent_ink: Color,
+    /// 动作行 hover / pressed 派生底色（sync 期从主题 token 派生）。
+    hover_bg: Color,
+    pressed_bg: Color,
+    /// 选择器高亮行 pressed 填充（accent 向 text_primary 压 18%）。
+    accent_pressed: Color,
     /// N4 结果空态 (SPEC-ui-empty-state A4): 空值字段/枚举全跳过时替 NaN 堆。
     empty: EmptyState,
 }
@@ -116,6 +126,9 @@ impl AnalysisPanel {
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             accent: Color::rgb(0.18, 0.35, 0.60),
             accent_ink: Color::WHITE,
+            hover_bg: Color::rgba(0.12, 0.12, 0.12, 0.10),
+            pressed_bg: Color::rgba(0.12, 0.12, 0.12, 0.18),
+            accent_pressed: Color::rgb(0.18, 0.35, 0.60).lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             empty: empty_analysis_state(),
         }
     }
@@ -249,6 +262,9 @@ impl Widget for AnalysisPanel {
         self.text_secondary = t.text_secondary();
         self.accent = t.accent();
         self.accent_ink = t.on_accent();
+        self.hover_bg = crate::ui_kit::hover_bg(&t);
+        self.pressed_bg = crate::ui_kit::pressed_bg(&t);
+        self.accent_pressed = crate::ui_kit::pressed_over(self.accent, &t);
         self.visible = app.histogram_visible;
         self.has_schema = app.has_file && app.schema.is_some();
         // 列名缓存: schema 指针变了才重建
@@ -327,7 +343,13 @@ impl Widget for AnalysisPanel {
                     let row = i + 1;
                     let r = self.row_rect(area, row);
                     let hovered = self.hover.get() == Some(row);
-                    if hovered {
+                    let pressed = self.pressed.get() == Some(row);
+                    if pressed || hovered {
+                        let fill = if pressed {
+                            self.accent_pressed
+                        } else {
+                            self.accent
+                        };
                         rects.push_rect(
                             Rect::from_xywh(
                                 r.origin.x + 2.0,
@@ -335,11 +357,11 @@ impl Widget for AnalysisPanel {
                                 area.size.width - 4.0,
                                 ROW_H - 4.0,
                             ),
-                            self.accent,
+                            fill,
                             3.0,
                         );
                     }
-                    let color = if hovered {
+                    let color = if pressed || hovered {
                         self.accent_ink
                     } else {
                         self.text_primary
@@ -366,18 +388,47 @@ impl Widget for AnalysisPanel {
                 }
             }
             Some(a) => {
-                // 顶部两行: 换字段 / 重跑
-                for (row, label) in [(ROW_BACK, "← 换个字段"), (ROW_RERUN, "↻ 重跑")] {
-                    let r = self.row_rect(area, row + 1);
-                    let hovered = self.hover.get() == Some(row + 1);
-                    let color = if hovered {
+                // 顶部两行: 换字段 / 重跑（图标 + 图文，hover/pressed 状态底）
+                for (row, kind, label) in [
+                    (ROW_BACK + 1, IconKind::ArrowLeft, ACTION_BACK_LABEL),
+                    (ROW_RERUN + 1, IconKind::Retry, ACTION_RERUN_LABEL),
+                ] {
+                    let r = self.row_rect(area, row);
+                    let hovered = self.hover.get() == Some(row);
+                    let pressed = self.pressed.get() == Some(row);
+                    if pressed || hovered {
+                        let bg = if pressed {
+                            self.pressed_bg
+                        } else {
+                            self.hover_bg
+                        };
+                        rects.push_rect(
+                            Rect::from_xywh(
+                                r.origin.x + 2.0,
+                                r.origin.y + 2.0,
+                                area.size.width - 4.0,
+                                ROW_H - 4.0,
+                            ),
+                            bg,
+                            3.0,
+                        );
+                    }
+                    let color = if pressed || hovered {
                         self.accent
                     } else {
                         self.text_secondary
                     };
+                    let icon_y = r.origin.y + (ROW_H - ACTION_ICON_SIZE) / 2.0;
+                    crate::ui_kit::paint_icon(
+                        rects,
+                        texts,
+                        kind,
+                        Rect::from_xywh(x, icon_y, ACTION_ICON_SIZE, ACTION_ICON_SIZE),
+                        color,
+                    );
                     texts.push_text(
                         label,
-                        x,
+                        x + ACTION_ICON_SIZE + ACTION_ICON_GAP,
                         vcenter_base(texts, r.origin.y, ROW_H),
                         LABEL_SIZE,
                         color,
@@ -546,14 +597,20 @@ impl Widget for AnalysisPanel {
         // 不知道能点」), 且按下拖出再抬起会残留高亮。
         match event {
             Event::CursorMoved(p) => {
-                self.hover.set(
-                    self.row_at(area, *p)
-                        .filter(|&r| self.row_clickable(area, r)),
-                );
+                let hit = self
+                    .row_at(area, *p)
+                    .filter(|&r| self.row_clickable(area, r));
+                self.hover.set(hit);
+                if let Some(pr) = self.pressed.get()
+                    && hit != Some(pr)
+                {
+                    self.pressed.set(None);
+                }
                 return EventResult::Ignored;
             }
             Event::CursorLeft => {
                 self.hover.set(None);
+                self.pressed.set(None);
                 return EventResult::Ignored;
             }
             _ => {}
@@ -617,6 +674,14 @@ impl Widget for AnalysisPanel {
     }
     fn children_mut(&mut self) -> &mut [Node] {
         &mut []
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hover.get().is_some() || self.pressed.get().is_some() {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -1170,6 +1235,270 @@ mod tests {
             panel.columns,
             vec!["a".to_string(), "b".to_string()],
             "字段列表 = schema 首见序全列, 不跟随显示配置 (D5)"
+        );
+    }
+
+    // ---- loglens-adoption T3: 分析面板图标/反馈 ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        use danqing::srgb_to_linear;
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    fn result_app(tag: &str) -> LogApp {
+        let mut app = LogApp::new_empty_at(Some(temp_cfg(tag)));
+        app.has_file = true;
+        app.schema = Some(Arc::new(danqing_log::jsonl::Schema {
+            columns: vec![
+                danqing_log::jsonl::Column {
+                    name: "level".into(),
+                    width_chars: 5,
+                },
+                danqing_log::jsonl::Column {
+                    name: "duration_ms".into(),
+                    width_chars: 11,
+                },
+            ],
+        }));
+        app.analysis_result = Some(Analysis {
+            field: "duration_ms".into(),
+            scope_rows: 5,
+            skipped: 0,
+            result: AnalysisResult::Numeric(danqing_log::analysis::NumericStats {
+                count: 5,
+                min: 1.0,
+                max: 5.0,
+                mean: 3.0,
+                p50: 3.0,
+                p95: 5.0,
+                p99: 5.0,
+                sampled: false,
+            }),
+        });
+        app
+    }
+
+    fn picker_app(tag: &str) -> LogApp {
+        let mut app = LogApp::new_empty_at(Some(temp_cfg(tag)));
+        app.has_file = true;
+        app.schema = Some(Arc::new(danqing_log::jsonl::Schema {
+            columns: vec![
+                danqing_log::jsonl::Column {
+                    name: "level".into(),
+                    width_chars: 5,
+                },
+                danqing_log::jsonl::Column {
+                    name: "duration_ms".into(),
+                    width_chars: 11,
+                },
+            ],
+        }));
+        app
+    }
+
+    fn layout_panel(panel: &mut AnalysisPanel) -> Rect {
+        let mut texts = TextBatch::new();
+        let size = panel.layout(Constraints::loose(Size::new(HIST_WIDTH, 600.0)), &mut texts);
+        Rect::new(Point::ZERO, size)
+    }
+
+    fn icon_ids(kinds: &[IconKind]) -> Vec<u16> {
+        use danqing::widget::{Icon, Widget};
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        for k in kinds {
+            Icon::new(*k).size(12.0).color(Color::BLACK).paint(
+                Rect::from_xywh(0.0, 0.0, 12.0, 12.0),
+                &mut rects,
+                &mut texts,
+            );
+        }
+        texts.icon_mask_ids()
+    }
+
+    #[test]
+    fn result_action_rows_paint_arrow_left_and_retry_masks() {
+        let app = result_app("t3-masks");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        let want = icon_ids(&[IconKind::ArrowLeft, IconKind::Retry]);
+        let got = texts.icon_mask_ids();
+        assert!(
+            want.iter().all(|id| got.contains(id)),
+            "动作行应画 ArrowLeft + Retry 掩码: {got:?}"
+        );
+        assert!(
+            !ACTION_BACK_LABEL.contains('←') && !ACTION_RERUN_LABEL.contains('↻'),
+            "动作行标签不得再含旧将就字符"
+        );
+
+        // 选择器态无动作行图标
+        let app = picker_app("t3-masks-picker");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(texts.icon_mask_ids().is_empty(), "选择器态不应画动作行图标");
+    }
+
+    #[test]
+    fn action_rows_hover_pressed_and_pointer() {
+        let app = result_app("t3-hover");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let row = ROW_BACK + 1;
+        let p = row_center(row);
+        let mut msgs = MsgQueue::default();
+
+        // hover：Pointer + hover_bg 底
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(panel.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.hover_bg)),
+            "动作行 hover 应画 hover_bg 底"
+        );
+
+        // press：无消息 + pressed_bg 底
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "按下当帧不得发消息");
+        assert_eq!(panel.pressed.get(), Some(row));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.pressed_bg)),
+            "动作行 pressed 应画 pressed_bg 底"
+        );
+        assert!(
+            !rects.instance_colors().contains(&lin(panel.hover_bg)),
+            "pressed 态不叠 hover_bg"
+        );
+
+        // release-inside → AnalysisBack
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalysisBack))),
+            "release-inside 发 AnalysisBack"
+        );
+        assert_eq!(panel.pressed.get(), None);
+
+        // CursorLeft 清 hover + pressed + 手型
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        panel.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(panel.hover.get(), None);
+        assert_eq!(panel.pressed.get(), None);
+        assert_eq!(panel.cursor_icon(), None);
+
+        // 不可点行不给手型
+        panel.event(&Event::CursorMoved(row_center(0)), area, &mut msgs);
+        assert_eq!(panel.hover.get(), None);
+        assert_eq!(panel.cursor_icon(), None);
+    }
+
+    #[test]
+    fn picker_rows_paint_pressed_fill_and_drag_out_cancels() {
+        let app = picker_app("t3-picker");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let p = row_center(2);
+        let mut msgs = MsgQueue::default();
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(panel.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.accent)),
+            "picker 行 hover 仍用 accent 填充"
+        );
+
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.accent_pressed)),
+            "picker 行 pressed 应画 accent 压一档填充"
+        );
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(panel.accent_ink)),
+            "picker 行 pressed 前景仍为 accent_ink"
+        );
+
+        // 拖到别行：pressed 清空、抬起不触发
+        panel.event(&Event::CursorMoved(row_center(1)), area, &mut msgs);
+        assert_eq!(panel.pressed.get(), None, "拖出行应清 pressed");
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: row_center(1),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalyzeField(_)))),
+            "拖出后抬起不得触发分析"
         );
     }
 }
