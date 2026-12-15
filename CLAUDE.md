@@ -4,6 +4,13 @@
 
 ## 状态
 
+- 2026-12-15 (**v1.5.1 已发布**): GitHub Release `v1.5.1` —— 便携 zip
+  `danqing-log-v1.5.1-win-x64.zip` (5,167,217 B, sha256 `a45e3826…`) + `.sha256`;
+  dev→master 合并 + tag `v1.5.1`。内容 = v1.5.0 后 44 笔: live-tail 默认跟随/贴底钳制/
+  心跳受阻 + 无边框窗口边缘拖拽 + UI 丰富化 V1 (图标/右键菜单/五落点空态/主题分段/
+  浮层阴影/交互反馈) + UTF-16 零星 NUL 误判修复。三件套: **611 绿** (186+411+11+3),
+  clippy 0, fmt 过。release notes 真身 `docs/release-notes-v1.5.1.md`。
+  **仅便携 zip** (MSIX/商店未打)。
 - 2026-12-14 (**live-tail 两批闭环, 人工验收通过**): 论坛反馈批 `live-tail-follow`
   (默认跟随/落点状态机/合并同语义) + 触发后续 `bottom-clamp` (贴底钳制: 视觉底
   = count−可见行, 毫行定点探针, 两界合并) —— spec→plan→build→review(双路
