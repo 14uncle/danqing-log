@@ -29,10 +29,10 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 ### Phase 2: 表格区与侧栏
 - [x] T2 表头 `列…` + 过滤栏 `字段…` + 展开标识 chevron（`src/view.rs`）
 - [x] T3 分析面板动作行图标/pressed/Pointer（`src/analysis_panel.rs`）
-- [ ] T4 RowList + 直方图 pressed/Pointer/release（`src/pick_list.rs`、`src/histogram.rs`）
+- [x] T4 RowList + 直方图 pressed/Pointer/release（`src/pick_list.rs`、`src/histogram.rs`）
 
 ### Checkpoint B
-- [ ] T2/T3/T4 三件套绿；既有业务测试零回退
+- [x] T2/T3/T4 三件套绿；既有业务测试零回退
 
 ### Phase 3: 浮层与设置卡
 - [ ] T5 Warn toast 关闭图标 + hover/pressed 叠层 + Pointer + release 关闭（`src/toast.rs` + `tests.rs` 整树锁）

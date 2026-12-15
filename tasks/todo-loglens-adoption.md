@@ -87,12 +87,12 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** `pick_list.rs`：`pressed_bg` 派生色 sync 缓存；按下行画 pressed 底（高亮行 pressed 填充 `accent.lerp(text_primary, 0.18)` + `accent_ink`）；`RowList::cursor_icon()` Pointer；既有 release-inside 保持。`histogram.rs`：可点桶行 hover 底 `hover_bg` + pressed 底 `pressed_bg` + accent 文字计数；清除行 pressed 底 `active_bg.lerp(text_primary, 0.18)` + 文本 primary（保持纯文字不加图标）；左键 press 锚点 → release-inside 发 `ApplyLevelFilter`（不可点行按下仍发 `Notice` 不进 pressed 锚点）；`CursorLeft` 清 hover+pressed；`cursor_icon()` Pointer（只读/不可点不给）。TDD 先红后绿。
 
 **Acceptance：**
-- [ ] RowList pressed 行填充色≠hover 填充色；高亮+pressed 组合色断言；press-only 不发、release-inside 发 on_pick 载荷；`CursorLeft` 复位；Pointer
-- [ ] 直方图可点桶行 hover/pressed 底断言（accent 文字保持）；清除行 pressed 底断言且保持纯文字；press-only 不发 `ApplyLevelFilter`、release-inside 发；拖出取消；不可点行按下发 `Notice` 且不发过滤；只读侧栏 `cursor_icon` None；Pointer
-- [ ] 既有直方图/RowList/四消费者测试零回退
-- [ ] 测试红→绿记录；三件套绿
+- [x] RowList pressed 行填充色≠hover 填充色；高亮+pressed 组合色断言；press-only 不发、release-inside 发 on_pick 载荷；`CursorLeft` 复位；Pointer
+- [x] 直方图可点桶行 hover/pressed 底断言（accent 文字保持）；清除行 pressed 底断言且保持纯文字；press-only 不发 `ApplyLevelFilter`、release-inside 发；拖出取消；不可点行按下发 `Notice` 且不发过滤；只读侧栏 `cursor_icon` None；Pointer
+- [x] 既有直方图/RowList/四消费者测试零回退
+- [x] 测试红→绿记录（红灯：`accent_pressed`/`clear_pressed_bg`/`cursor_icon` 缺失编译红；绿：pick_list 14 测 + histogram 20 测全过、全量 603 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；RowList pressed_bg/accent_pressed + Pointer；直方图桶行 hover/pressed 底 + 清除行 clear_pressed_bg + release 触发 + Pointer）
 **Verification：** `cargo test pick_list` + `cargo test histogram` + `cargo test`
 **Dependencies：** T1
 **Files：** `src/pick_list.rs`、`src/histogram.rs`
@@ -102,7 +102,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 
 ## Checkpoint B
 
-- [ ] T2/T3/T4 红→绿；`cargo test` 全绿；既有业务测试零回退
+- [x] T2/T3/T4 红→绿；`cargo test` 全绿；既有业务测试零回退
 
 ---
 
