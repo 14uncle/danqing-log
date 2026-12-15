@@ -111,13 +111,13 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md` · Plan
 **Description：** `toast.rs`：右侧 `Close` 12px affordance；`content_w`/截断预算计入 `TOAST_CLOSE_SIZE(12)+TOAST_CLOSE_GAP(8)`；新增 `hovered`/`pressed` cell 与 `hover_bg`/`pressed_bg` 叠层（**不换不透明底**）；关闭图标色 idle secondary / hover primary / pressed accent；`CursorMoved`/`CursorLeft` 维护；左键 press 锚点 → release-inside 发 `DismissNotice`（拖出/在外不发）；`cursor_icon()` visible && (hovered||pressed) Pointer。同步更新 `toast.rs` 既有 press-only 测试与 `tests.rs` 整树行为锁 `toast_gets_the_click_before_modal_popover`（press+release）。
 
 **Acceptance：**
-- [ ] paint 产 `Close` 掩码（文案仍画）；截断预算与宽上限仍成立
-- [ ] hover 叠层 `hover_bg` / pressed 叠层 `pressed_bg` 实测绘制；关闭图标三态色断言；底色仍不透明 `background()`
-- [ ] press-only / 拖出不发 `DismissNotice`；release-inside 发；`CursorLeft` 复位；Pointer；隐藏时零拦截与矩形外放行保持
-- [ ] `tests.rs` 整树锁更新为 press+release 且仍验证 toast 先于模态弹层收到点击
-- [ ] 既有软阴影/点位/Info 零绘制/生命周期测试零回退；测试红→绿记录；三件套绿
+- [x] paint 产 `Close` 掩码（文案仍画）；截断预算与宽上限仍成立
+- [x] hover 叠层 `hover_bg` / pressed 叠层 `pressed_bg` 实测绘制；关闭图标三态色断言；底色仍不透明 `background()`
+- [x] press-only / 拖出不发 `DismissNotice`；release-inside 发；`CursorLeft` 复位；Pointer；隐藏时零拦截与矩形外放行保持
+- [x] `tests.rs` 整树锁更新为 press+release 且仍验证 toast 先于模态弹层收到点击
+- [x] 既有软阴影/点位/Info 零绘制/生命周期测试零回退；测试红→绿记录（红灯：`pressed` 字段缺失编译红；绿：toast 模块 + 整树锁全过、全量 605 passed）
 
-**状态：** 待开始
+**状态：** ✅ 完成（2026-12-15；Close 12px affordance + 不透明底上叠 hover/pressed 圆角层 + release 关闭 + Pointer；`tests.rs` 整树锁同步）
 **Verification：** `cargo test toast` + `cargo test toast_gets_the_click_before_modal_popover` + `cargo test`
 **Dependencies：** T1
 **Files：** `src/toast.rs`、`src/tests.rs`

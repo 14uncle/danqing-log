@@ -3735,23 +3735,46 @@ fn toast_gets_the_click_before_modal_popover() {
     let size = tree.layout(Constraints::tight(area.size), &mut texts);
     tree.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
 
-    let click = Event::MouseInput {
-        button: MouseButton::Left,
-        pressed: true,
-        // 水平窗中 (toast 水平居中，中点必落在其上); y 见函数头同源声明。
-        position: Point::new(640.0, 800.0 - crate::view::STATUS_HEIGHT - 8.0 - 18.0),
-    };
+    let p = Point::new(640.0, 800.0 - crate::view::STATUS_HEIGHT - 8.0 - 18.0);
     let mut msgs = MsgQueue::new();
-    let result = tree.event(&click, area, &mut msgs);
+    let press = tree.event(
+        &Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: p,
+        },
+        area,
+        &mut msgs,
+    );
     assert_eq!(
-        result,
+        press,
         EventResult::Consumed,
-        "toast 命中须消费 (弹层收不到)"
+        "toast 按下须消费 (弹层收不到)"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::DismissNotice))),
+        "按下当帧不关 toast (press→release)"
+    );
+    let release = tree.event(
+        &Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: p,
+        },
+        area,
+        &mut msgs,
+    );
+    assert_eq!(
+        release,
+        EventResult::Consumed,
+        "toast 抬起须消费 (弹层收不到)"
     );
     assert!(
         msgs.iter()
             .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::DismissNotice))),
-        "点击 toast 须出 DismissNotice"
+        "点击 toast 抬起须出 DismissNotice"
     );
     assert!(
         !msgs

@@ -35,7 +35,7 @@ Source spec: `../danqing/docs/specs/SPEC-loglens-adoption-2026-12-15.md`
 - [x] T2/T3/T4 三件套绿；既有业务测试零回退
 
 ### Phase 3: 浮层与设置卡
-- [ ] T5 Warn toast 关闭图标 + hover/pressed 叠层 + Pointer + release 关闭（`src/toast.rs` + `tests.rs` 整树锁）
+- [x] T5 Warn toast 关闭图标 + hover/pressed 叠层 + Pointer + release 关闭（`src/toast.rs` + `tests.rs` 整树锁）
 - [ ] T6 设置卡 `SubmitInput` / `Link` pressed + Pointer + release（`src/settings.rs`）
 
 ### Checkpoint C

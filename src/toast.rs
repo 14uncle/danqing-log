@@ -19,7 +19,7 @@ use std::any::Any;
 use std::cell::Cell;
 
 use danqing::event::MouseButton;
-use danqing::widget::{EventResult, MsgQueue, Widget};
+use danqing::widget::{EventResult, IconKind, MsgQueue, Widget};
 use danqing::{Color, Constraints, Event, Point, Rect, RectBatch, Shadow, Size, TextBatch, Theme};
 
 use crate::{LogApp, Msg, NoticeKind};
@@ -40,6 +40,9 @@ const RADIUS: f32 = 8.0;
 const BAR_INSET: f32 = 8.0;
 /// 宽度硬顶 (spec D8): 另受窗口宽 ×0.6 约束, 取小。
 const MAX_W: f32 = 520.0;
+/// 右侧关闭图标边长与图文间距。
+const CLOSE_SIZE: f32 = 12.0;
+const CLOSE_GAP: f32 = 8.0;
 
 /// D8 上限单点: `min(窗口宽×0.6, MAX_W)` —— paint 的文案截断预算与 toast_rect
 /// 的矩形钳制是同一条线, 收口防两处各算各的 (测试期望值也走它)。
@@ -71,6 +74,14 @@ pub(crate) struct Toast {
     shadow: Shadow,
     /// 命中同源缓存 (paint 写, event 读)。
     hit_rect: Cell<Rect>,
+    /// hover / pressed 反馈态与派生叠层色（sync 期从主题 token 派生）。
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
+    hover_bg: Color,
+    pressed_bg: Color,
+    close_idle: Color,
+    close_hover: Color,
+    close_pressed: Color,
 }
 
 impl Toast {
@@ -88,6 +99,13 @@ impl Toast {
                 color: Color::TRANSPARENT,
             },
             hit_rect: Cell::new(Rect::default()),
+            hovered: Cell::new(false),
+            pressed: Cell::new(false),
+            hover_bg: Color::TRANSPARENT,
+            pressed_bg: Color::TRANSPARENT,
+            close_idle: Color::TRANSPARENT,
+            close_hover: Color::TRANSPARENT,
+            close_pressed: Color::TRANSPARENT,
         }
     }
 }
@@ -102,6 +120,11 @@ impl Widget for Toast {
         self.bar = t.danger();
         self.fg = t.text_primary();
         self.shadow = t.shadow_md();
+        self.hover_bg = crate::ui_kit::hover_bg(&t);
+        self.pressed_bg = crate::ui_kit::pressed_bg(&t);
+        self.close_idle = t.text_secondary();
+        self.close_hover = t.text_primary();
+        self.close_pressed = t.accent();
         match &app.notice {
             Some((text, NoticeKind::Warn)) => {
                 self.text = text.clone();
@@ -111,6 +134,8 @@ impl Widget for Toast {
             _ => {
                 self.visible = false;
                 self.text.clear();
+                self.hovered.set(false);
+                self.pressed.set(false);
             }
         }
     }
@@ -129,11 +154,11 @@ impl Widget for Toast {
         let cap = width_cap(area.size.width);
         // 截断走框架 canonical helper (`fit::ellipsize_tail` 内部已为「…」腾位,
         // 总宽 ≤ cap 是其实现保证; 「…」= U+2026 在 Sarasa 子集内, 现网文案实证)。
+        // 预算扣除右侧关闭图标 + 间距，避免图标压字/溢出。
+        let reserve = BAR_W + BAR_GAP + PAD_X * 2.0 + CLOSE_SIZE + CLOSE_GAP;
         let shown =
-            danqing::fit::ellipsize_tail(&self.text, cap - BAR_W - BAR_GAP - PAD_X * 2.0, |t| {
-                texts.measure(t, px)
-            });
-        let content_w = texts.measure(&shown, px) + BAR_W + BAR_GAP + PAD_X * 2.0;
+            danqing::fit::ellipsize_tail(&self.text, cap - reserve, |t| texts.measure(t, px));
+        let content_w = texts.measure(&shown, px) + reserve;
         let r = toast_rect(area, content_w);
         self.hit_rect.set(r);
         // 软阴影先画 (SPEC-ui-visual-depth A4): push_soft_shadow 契约 = 同层
@@ -143,6 +168,18 @@ impl Widget for Toast {
         rects.push_soft_shadow(r, RADIUS, s.offset, s.blur_radius, s.color);
         // 不透明底 (card_shell 同款论据: surface 系半透明 token 不能当浮层底) + 圆角。
         rects.push_rect(r, self.bg, RADIUS);
+        // hover / pressed 用圆角叠层（不换不透明底：暗色 surface_variant 是半透明
+        // token，直接换底会透出底下内容）。
+        let hovered = self.hovered.get();
+        let pressed = self.pressed.get();
+        if hovered || pressed {
+            let overlay = if pressed {
+                self.pressed_bg
+            } else {
+                self.hover_bg
+            };
+            rects.push_rect(r, overlay, RADIUS);
+        }
         // 左色条 (Warn 语义色, 圆角内缩不顶角)。
         rects.push_rect(
             Rect::from_xywh(
@@ -164,25 +201,83 @@ impl Widget for Toast {
             px,
             self.fg,
         );
+        // 右侧关闭 affordance（整块 toast 可点消，图标只作可点暗示 + 三态色）。
+        let close_color = if pressed {
+            self.close_pressed
+        } else if hovered {
+            self.close_hover
+        } else {
+            self.close_idle
+        };
+        crate::ui_kit::paint_icon(
+            rects,
+            texts,
+            IconKind::Close,
+            Rect::from_xywh(
+                r.origin.x + r.size.width - PAD_X - CLOSE_SIZE,
+                r.origin.y + (TOAST_H - CLOSE_SIZE) / 2.0,
+                CLOSE_SIZE,
+                CLOSE_SIZE,
+            ),
+            close_color,
+        );
     }
 
     fn event(&mut self, event: &Event, _area: Rect, msgs: &mut MsgQueue) -> EventResult {
-        // 非模态铁律: 不现身时零拦截; 现身时也只拦自身矩形内的左键按下。
+        // 非模态铁律: 不现身时零拦截; 现身时只拦自身矩形内的左键交互。
         if !self.visible {
             return EventResult::Ignored;
         }
-        if let Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position,
-        } = event
-        {
-            if self.hit_rect.get().contains(*position) {
-                msgs.push(Box::new(Msg::DismissNotice));
-                return EventResult::Consumed;
+        match event {
+            Event::CursorMoved(p) => {
+                let inside = self.hit_rect.get().contains(*p);
+                self.hovered.set(inside);
+                if !inside {
+                    self.pressed.set(false);
+                }
+                EventResult::Ignored
             }
+            Event::CursorLeft => {
+                self.hovered.set(false);
+                self.pressed.set(false);
+                EventResult::Ignored
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position,
+            } => {
+                if self.hit_rect.get().contains(*position) {
+                    self.pressed.set(true);
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position,
+            } => {
+                if !self.pressed.get() {
+                    return EventResult::Ignored;
+                }
+                self.pressed.set(false);
+                if self.hit_rect.get().contains(*position) {
+                    msgs.push(Box::new(Msg::DismissNotice));
+                }
+                EventResult::Consumed
+            }
+            _ => EventResult::Ignored,
         }
-        EventResult::Ignored
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.visible && (self.hovered.get() || self.pressed.get()) {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -357,19 +452,33 @@ mod tests {
         assert!(r.size.width > 0.0, "paint 须缓存命中矩形");
 
         let mut msgs = MsgQueue::new();
-        let inside = Event::MouseInput {
+        let center = Point::new(
+            r.origin.x + r.size.width / 2.0,
+            r.origin.y + r.size.height / 2.0,
+        );
+        let inside_down = Event::MouseInput {
             button: MouseButton::Left,
             pressed: true,
-            position: Point::new(
-                r.origin.x + r.size.width / 2.0,
-                r.origin.y + r.size.height / 2.0,
-            ),
+            position: center,
         };
-        assert_eq!(t.event(&inside, AREA, &mut msgs), EventResult::Consumed);
+        let inside_up = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: center,
+        };
+        assert_eq!(
+            t.event(&inside_down, AREA, &mut msgs),
+            EventResult::Consumed
+        );
+        assert!(
+            msgs.is_empty(),
+            "按下当帧不发 DismissNotice (press→release)"
+        );
+        assert_eq!(t.event(&inside_up, AREA, &mut msgs), EventResult::Consumed);
         assert!(
             msgs.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::DismissNotice))),
-            "矩形内点击须出 DismissNotice"
+            "矩形内抬起须出 DismissNotice"
         );
 
         let mut msgs = MsgQueue::new();
@@ -380,6 +489,129 @@ mod tests {
         };
         assert_eq!(t.event(&outside, AREA, &mut msgs), EventResult::Ignored);
         assert_eq!(msgs.len(), 0, "矩形外零消息 (非模态放行)");
+    }
+
+    // ---- loglens-adoption T5: toast 关闭图标 + hover/pressed 叠层 + release ----
+
+    fn icon_mask(kind: danqing::widget::IconKind) -> Vec<u16> {
+        use danqing::widget::{Icon, Widget};
+        let mut texts = TextBatch::default();
+        let mut rects = RectBatch::new();
+        Icon::new(kind).size(12.0).color(Color::BLACK).paint(
+            Rect::from_xywh(0.0, 0.0, 12.0, 12.0),
+            &mut rects,
+            &mut texts,
+        );
+        texts.icon_mask_ids()
+    }
+
+    #[test]
+    fn toast_paints_close_icon_and_hover_pressed_overlays() {
+        let app = app_with_notice("先点选源再调", NoticeKind::Warn);
+        let mut t = synced_toast(&app);
+        let th = app.theme.theme();
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        t.paint(AREA, &mut rects, &mut texts);
+        let close_ids = icon_mask(danqing::widget::IconKind::Close);
+        let got = texts.icon_mask_ids();
+        assert!(
+            close_ids.iter().all(|id| got.contains(id)),
+            "toast 应画 Close 掩码: {got:?}"
+        );
+        assert!(
+            !paints_color(&rects, crate::ui_kit::hover_bg(&th)),
+            "常态不得叠 hover_bg"
+        );
+        let r = t.hit_rect.get();
+        let center = Point::new(
+            r.origin.x + r.size.width / 2.0,
+            r.origin.y + r.size.height / 2.0,
+        );
+        let mut msgs = MsgQueue::new();
+
+        // hover：叠层 + Pointer
+        t.event(&Event::CursorMoved(center), AREA, &mut msgs);
+        assert!(t.hovered.get());
+        assert_eq!(t.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        t.paint(AREA, &mut rects, &mut texts);
+        assert!(
+            paints_color(&rects, crate::ui_kit::hover_bg(&th)),
+            "hover 应叠 hover_bg 圆角层"
+        );
+        // 底色仍是不透明 background()（未被半透明 token 替换）
+        assert!(paints_color(&rects, th.background()));
+
+        // pressed：叠层换 pressed_bg、Pointer 保持
+        t.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: center,
+            },
+            AREA,
+            &mut msgs,
+        );
+        assert!(t.pressed.get());
+        assert_eq!(t.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        t.paint(AREA, &mut rects, &mut texts);
+        assert!(
+            paints_color(&rects, crate::ui_kit::pressed_bg(&th)),
+            "pressed 应叠 pressed_bg 圆角层"
+        );
+        assert!(!paints_color(&rects, crate::ui_kit::hover_bg(&th)));
+
+        // CursorLeft 复位 hover/pressed 与手型
+        t.event(&Event::CursorLeft, AREA, &mut msgs);
+        assert!(!t.hovered.get());
+        assert!(!t.pressed.get());
+        assert_eq!(t.cursor_icon(), None);
+    }
+
+    #[test]
+    fn toast_click_requires_release_inside() {
+        let app = app_with_notice("偏移须是毫秒整数 (如 -3000)", NoticeKind::Warn);
+        let mut t = synced_toast(&app);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        t.paint(AREA, &mut rects, &mut texts);
+        let r = t.hit_rect.get();
+        let center = Point::new(
+            r.origin.x + r.size.width / 2.0,
+            r.origin.y + r.size.height / 2.0,
+        );
+        let outside = Point::new(4.0, 4.0);
+        let ev = |pressed, position| Event::MouseInput {
+            button: MouseButton::Left,
+            pressed,
+            position,
+        };
+        let mut msgs = MsgQueue::new();
+
+        // 按下后拖出再抬起：不发、Consumed、pressed 复位
+        assert_eq!(
+            t.event(&ev(true, center), AREA, &mut msgs),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            t.event(&ev(false, outside), AREA, &mut msgs),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "拖出抬起不发 DismissNotice");
+        assert!(!t.pressed.get());
+
+        // 区内按下 + 区内抬起：恰一条
+        t.event(&ev(true, center), AREA, &mut msgs);
+        t.event(&ev(false, center), AREA, &mut msgs);
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(
+            msgs[0].downcast_ref::<Msg>(),
+            Some(Msg::DismissNotice)
+        ));
     }
 
     /// 不现身时事件全放行 (Overlay 关态零拦截同款纪律)。
