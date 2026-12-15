@@ -165,6 +165,10 @@ pub(crate) struct LevelHistogram {
     /// 「倾向不做 hover」由此改判)。**只在可点行上给反馈**是有意的 —— 反馈本身
     /// 就把「哪几行能点」教给了用户。
     hover: std::cell::Cell<Option<usize>>,
+    /// 可点行 pressed 锚点（左键按下 → release-inside 才触发）。
+    pressed: std::cell::Cell<Option<usize>>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: std::cell::Cell<Rect>,
     // 主题色在 sync 期解析并缓存, paint 期零查表 (与 view.rs 同款)。
     bg: Color,
     text_primary: Color,
@@ -173,6 +177,10 @@ pub(crate) struct LevelHistogram {
     active_bg: Color,
     /// 强调色 —— hover 反馈用它 (与「生效行」的底色是两个通道, 不会混)。
     accent: Color,
+    /// hover / pressed 派生底 (可点桶行) 与清除行 pressed 底。
+    hover_bg: Color,
+    pressed_bg: Color,
+    clear_pressed_bg: Color,
     /// 语义色板 (横条着色)。与 `text_*` 一样在 sync 期解析 —— 它**随主题变**
     /// (暗色底要提亮, 见 `view::LevelPalette`)。
     palette: view::LevelPalette,
@@ -188,11 +196,16 @@ impl LevelHistogram {
             file_open: false,
             active: None,
             hover: std::cell::Cell::new(None),
+            pressed: std::cell::Cell::new(None),
+            area: std::cell::Cell::new(Rect::default()),
             bg: Color::rgb(1.0, 1.0, 1.0),
             text_primary: Color::rgb(0.12, 0.12, 0.12),
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             active_bg: Color::rgb(0.93, 0.93, 0.94),
             accent: Color::rgb(0.18, 0.35, 0.60),
+            hover_bg: Color::rgba(0.12, 0.12, 0.12, 0.10),
+            pressed_bg: Color::rgba(0.12, 0.12, 0.12, 0.18),
+            clear_pressed_bg: Color::rgb(0.93, 0.93, 0.94).lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             // 占位, 与上面几支同款 —— 首帧 sync 就会被真主题覆盖。
             palette: view::LevelPalette::light_cell(),
         }
@@ -256,6 +269,9 @@ impl Widget for LevelHistogram {
         self.text_secondary = t.text_secondary();
         self.active_bg = t.surface_variant();
         self.accent = t.accent();
+        self.hover_bg = crate::ui_kit::hover_bg(&t);
+        self.pressed_bg = crate::ui_kit::pressed_bg(&t);
+        self.clear_pressed_bg = crate::ui_kit::pressed_over(self.active_bg, &t);
         self.palette = view::LevelPalette::for_cell(&t);
         self.counts = *app.level_counts.as_ref();
         let queries_changed = self.queries != app.level_queries;
@@ -279,6 +295,18 @@ impl Widget for LevelHistogram {
                     .is_some_and(|q| app.parse_filter(q) == applied)
             });
         }
+        // 可点性变化（如清除筛选生效 / 子句表变化）: 不再可点的 hover/pressed 行
+        // 立即复位，防手型与高亮残留。
+        if self.hover.get().is_some_and(|i| !self.is_row_clickable(i)) {
+            self.hover.set(None);
+        }
+        if self
+            .pressed
+            .get()
+            .is_some_and(|i| !self.is_row_clickable(i))
+        {
+            self.pressed.set(None);
+        }
     }
 
     fn layout(&mut self, constraints: Constraints, _texts: &mut TextBatch) -> Size {
@@ -295,6 +323,7 @@ impl Widget for LevelHistogram {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         // 归零即不画 —— 与 layout 的判定同一依据 (宽度), 不重复判断 visible。
         if area.size.width < 1.0 {
             return;
@@ -344,14 +373,32 @@ impl Widget for LevelHistogram {
                     3.0,
                 );
             }
+            let clickable = self.queries[*level as usize].is_some();
+            let hovered = clickable && self.hover.get() == Some(i);
+            let pressed = clickable && self.pressed.get() == Some(i);
+            if hovered || pressed {
+                let bg = if pressed {
+                    self.pressed_bg
+                } else {
+                    self.hover_bg
+                };
+                rects.push_rect(
+                    Rect::from_xywh(
+                        area.origin.x + 2.0,
+                        row_y - 2.0,
+                        area.size.width - 4.0,
+                        ROW_H - 2.0,
+                    ),
+                    bg,
+                    3.0,
+                );
+            }
 
             // 级别名 (左) + 计数 (右对齐)
             //  - 只读行: 次要色降噪 (点不动, 不该显得可交互)
             //  - 可点行: 正文色
-            //  - 悬停的可点行: 强调色 —— 人工验收要求「让用户知道是可点击对象」
-            let clickable = self.queries[*level as usize].is_some();
-            let hovered = clickable && self.hover.get() == Some(i);
-            let color = if hovered {
+            //  - 悬停/按下的可点行: 强调色 —— 人工验收要求「让用户知道是可点击对象」
+            let color = if hovered || pressed {
                 self.accent
             } else if clickable {
                 self.text_primary
@@ -370,7 +417,7 @@ impl Widget for LevelHistogram {
                 right - count_w,
                 baseline,
                 LABEL_SIZE,
-                if hovered {
+                if hovered || pressed {
                     self.accent
                 } else {
                     self.text_secondary
@@ -409,7 +456,10 @@ impl Widget for LevelHistogram {
                 ROW_H - 2.0,
             );
             let hovered = self.hover.get() == Some(CLEAR_ROW);
-            if hovered {
+            let pressed = self.pressed.get() == Some(CLEAR_ROW);
+            if pressed {
+                rects.push_rect(btn, self.clear_pressed_bg, 3.0);
+            } else if hovered {
                 rects.push_rect(btn, self.active_bg, 3.0);
             }
             // 不带前缀符号: 原 `✕` 不在内嵌 Sarasa 子集里 (栅格化 0×0 空字形,
@@ -426,7 +476,7 @@ impl Widget for LevelHistogram {
                 tx,
                 baseline,
                 LABEL_SIZE,
-                if hovered {
+                if hovered || pressed {
                     self.text_primary
                 } else {
                     self.accent
@@ -447,6 +497,7 @@ impl Widget for LevelHistogram {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         if area.size.width < 1.0 {
             return EventResult::Ignored;
         }
@@ -454,18 +505,24 @@ impl Widget for LevelHistogram {
         // 人工验收反馈「鼠标挪上去 UI 没有反馈」, 这条即其修法。
         match event {
             Event::CursorMoved(p) => {
-                self.hover
-                    .set(row_at(area, *p, self.top_inset()).filter(|i| self.is_row_clickable(*i)));
+                let hit = row_at(area, *p, self.top_inset()).filter(|i| self.is_row_clickable(*i));
+                self.hover.set(hit);
+                if let Some(pr) = self.pressed.get()
+                    && hit != Some(pr)
+                {
+                    self.pressed.set(None);
+                }
                 return EventResult::Ignored;
             }
             Event::CursorLeft => {
                 self.hover.set(None);
+                self.pressed.set(None);
                 return EventResult::Ignored;
             }
             _ => {}
         }
         let Event::MouseInput {
-            pressed: true,
+            pressed,
             position,
             button: MouseButton::Left,
             ..
@@ -473,6 +530,25 @@ impl Widget for LevelHistogram {
         else {
             return EventResult::Ignored;
         };
+        // 抬起：与按下锚点同一可点行才触发（按钮类 release-inside 语义）。
+        if !*pressed {
+            let Some(pr) = self.pressed.get() else {
+                return EventResult::Ignored;
+            };
+            self.pressed.set(None);
+            let hit =
+                row_at(area, *position, self.top_inset()).filter(|i| self.is_row_clickable(*i));
+            if hit == Some(pr) {
+                if pr == CLEAR_ROW {
+                    if let Some(l) = self.active {
+                        msgs.push(Box::new(Msg::ApplyLevelFilter(l)));
+                    }
+                } else {
+                    msgs.push(Box::new(Msg::ApplyLevelFilter(Level::ALL[pr])));
+                }
+            }
+            return EventResult::Consumed;
+        }
         let Some(i) = row_at(area, *position, self.top_inset()) else {
             return EventResult::Ignored;
         };
@@ -492,16 +568,23 @@ impl Widget for LevelHistogram {
             )));
             return EventResult::Consumed;
         }
-        if i == CLEAR_ROW {
-            // 「清除筛选」走与「再点生效行」同一套切换语义 (可点判定已保证
-            // active 为 Some)。
-            if let Some(l) = self.active {
-                msgs.push(Box::new(Msg::ApplyLevelFilter(l)));
-            }
-            return EventResult::Consumed;
-        }
-        msgs.push(Box::new(Msg::ApplyLevelFilter(Level::ALL[i])));
+        self.pressed.set(Some(i));
         EventResult::Consumed
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hover.get().is_some_and(|i| self.is_row_clickable(i))
+            || self.pressed.get().is_some_and(|i| self.is_row_clickable(i))
+        {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let area = self.area.get();
+        (area.size.width >= 1.0 && area.size.height >= 1.0).then_some(area)
     }
 }
 
@@ -699,21 +782,39 @@ mod tests {
         w.active = Some(Level::Error); // 模拟 `level=ERROR*` 已生效
 
         let r = row_rect(area, CLEAR_ROW, 0.0);
-        let ev = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point {
-                x: r.origin.x + 4.0,
-                y: r.origin.y + 4.0,
-            },
+        let p = Point {
+            x: r.origin.x + 4.0,
+            y: r.origin.y + 4.0,
         };
         let mut q = MsgQueue::default();
         assert_eq!(
-            w.event(&ev, area, &mut q),
+            w.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut q
+            ),
             EventResult::Consumed,
-            "点击清除行应被消费"
+            "按下清除行应被消费"
         );
-        assert!(!q.is_empty(), "清除行点击必须发出消息");
+        assert!(q.is_empty(), "按下当帧不发消息 (press→release)");
+        assert_eq!(
+            w.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p,
+                },
+                area,
+                &mut q
+            ),
+            EventResult::Consumed,
+            "抬起清除行应被消费"
+        );
+        assert!(!q.is_empty(), "清除行 click 必须发出消息");
     }
 
     /// 只读侧栏 (全 None 子句表) 下点击仍必须被**吞掉** (不穿透去选中底下的日志行),
@@ -992,5 +1093,237 @@ mod tests {
              按 advance 居中不等于看着居中",
             (ink_c - btn_c).abs()
         );
+    }
+
+    // ---- loglens-adoption T4: 直方图 pressed 视觉 + release + Pointer ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        use danqing::srgb_to_linear;
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    fn synced_histogram(tag: &str) -> (LevelHistogram, LogApp) {
+        let mut app = LogApp::new_empty_at(Some(std::env::temp_dir().join(format!(
+            "danqing-log-hist-{tag}-{}.toml",
+            std::process::id()
+        ))));
+        app.schema = Some(std::sync::Arc::new(crate::jsonl::Schema {
+            columns: vec![crate::jsonl::Column {
+                name: "level".into(),
+                width_chars: 5,
+            }],
+        }));
+        app.level_queries = levels::level_queries_for("level");
+        let mut w = LevelHistogram::new();
+        w.sync(&app);
+        (w, app)
+    }
+
+    fn row_point(area: Rect, i: usize) -> Point {
+        let r = row_rect(area, i, 0.0);
+        Point {
+            x: r.origin.x + r.size.width / 2.0,
+            y: r.origin.y + r.size.height / 2.0,
+        }
+    }
+
+    #[test]
+    fn clickable_row_press_release_emits_with_hover_pressed_backdrop_and_pointer() {
+        let (mut w, app) = synced_histogram("t4-click");
+        let area = Rect::from_xywh(0.0, 0.0, HIST_WIDTH, 600.0);
+        let row = Level::ALL
+            .iter()
+            .position(|l| *l == Level::Error)
+            .expect("Error 在 ALL 内");
+        let p = row_point(area, row);
+        let mut q = MsgQueue::default();
+
+        w.event(&Event::CursorMoved(p), area, &mut q);
+        assert_eq!(w.hover.get(), Some(row));
+        assert_eq!(w.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        w.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(w.hover_bg)),
+            "可点桶行 hover 应画 hover_bg"
+        );
+        assert!(
+            w.hit_area().is_some_and(|hit| hit.contains(p)),
+            "渲染后 hit_area 应覆盖直方图区域 (框架手型探测前提)"
+        );
+
+        q.clear();
+        assert_eq!(
+            w.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p
+                },
+                area,
+                &mut q
+            ),
+            EventResult::Consumed
+        );
+        assert!(q.is_empty(), "按下当帧不发 ApplyLevelFilter");
+        assert_eq!(w.pressed.get(), Some(row));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        w.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(w.pressed_bg)),
+            "可点桶行 pressed 应画 pressed_bg"
+        );
+        assert!(
+            !rects.instance_colors().contains(&lin(w.hover_bg)),
+            "pressed 桶行不叠 hover_bg"
+        );
+
+        assert_eq!(
+            w.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p
+                },
+                area,
+                &mut q
+            ),
+            EventResult::Consumed
+        );
+        assert!(
+            q.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::ApplyLevelFilter(Level::Error))
+            )),
+            "release-inside 发 ApplyLevelFilter(Error)"
+        );
+        assert_eq!(w.pressed.get(), None);
+
+        // 按下后拖出：清 pressed、抬起不发消息
+        let other = row_point(area, (row + 1) % Level::ALL.len());
+        w.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut q,
+        );
+        w.event(&Event::CursorMoved(other), area, &mut q);
+        assert_eq!(w.pressed.get(), None, "拖出行应清 pressed");
+        q.clear();
+        w.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: other,
+            },
+            area,
+            &mut q,
+        );
+        assert!(q.is_empty(), "拖出后抬起不发过滤");
+
+        // CursorLeft 清 hover/pressed + 手型
+        w.event(&Event::CursorMoved(p), area, &mut q);
+        w.event(&Event::CursorLeft, area, &mut q);
+        assert_eq!(w.hover.get(), None);
+        assert_eq!(w.pressed.get(), None);
+        assert_eq!(w.cursor_icon(), None);
+        std::fs::remove_file(std::env::temp_dir().join(format!(
+            "danqing-log-hist-t4-click-{}.toml",
+            std::process::id()
+        )))
+        .ok();
+        let _ = app;
+    }
+
+    #[test]
+    fn clear_row_pressed_paints_clear_fill_and_readonly_has_no_pointer() {
+        let (mut w, app) = synced_histogram("t4-clear");
+        w.active = Some(Level::Error);
+        let area = Rect::from_xywh(0.0, 0.0, HIST_WIDTH, 600.0);
+        let p = row_point(area, CLEAR_ROW);
+        let mut q = MsgQueue::default();
+        w.event(&Event::CursorMoved(p), area, &mut q);
+        assert_eq!(w.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        w.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut q,
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        w.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(w.clear_pressed_bg)),
+            "清除行 pressed 应画 clear_pressed_bg"
+        );
+        // 清除行仍是纯文字（不新增图标）
+        assert!(texts.icon_mask_ids().is_empty());
+
+        // 只读侧栏：不可点行无 hover / 无 pressed / 无手型
+        let mut ro = LevelHistogram::new();
+        let rp = row_point(area, 0);
+        ro.event(&Event::CursorMoved(rp), area, &mut q);
+        assert_eq!(ro.hover.get(), None);
+        assert_eq!(ro.cursor_icon(), None);
+        q.clear();
+        ro.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: rp,
+            },
+            area,
+            &mut q,
+        );
+        assert_eq!(ro.pressed.get(), None, "不可点行不进入 pressed 锚点");
+        assert!(matches!(
+            q.first().and_then(|m| m.downcast_ref::<Msg>()),
+            Some(Msg::Notice(_, crate::NoticeKind::Warn))
+        ));
+        let _ = app;
+    }
+
+    #[test]
+    fn clear_row_hover_and_pressed_reset_when_filter_removed() {
+        let (mut w, mut app) = synced_histogram("t4-clear-stale");
+        app.filter_applied = "level=ERROR*".into();
+        w.sync(&app);
+        assert_eq!(w.active, Some(Level::Error));
+        let area = Rect::from_xywh(0.0, 0.0, HIST_WIDTH, 600.0);
+        let p = row_point(area, CLEAR_ROW);
+        let mut q = MsgQueue::default();
+        w.event(&Event::CursorMoved(p), area, &mut q);
+        w.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut q,
+        );
+        assert_eq!(w.hover.get(), Some(CLEAR_ROW));
+        assert_eq!(w.pressed.get(), Some(CLEAR_ROW));
+
+        app.filter_applied.clear();
+        w.sync(&app);
+        assert_eq!(w.active, None);
+        assert_eq!(w.hover.get(), None, "清除筛选生效后清除行 hover 应复位");
+        assert_eq!(w.pressed.get(), None, "清除筛选生效后清除行 pressed 应复位");
+        assert_eq!(w.cursor_icon(), None, "不可点行不得残留手型");
     }
 }

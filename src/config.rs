@@ -109,7 +109,7 @@ pub(crate) enum AppTheme {
 }
 
 impl AppTheme {
-    /// 选项索引 (Dropdown 用)。
+    /// 主题索引 (主题分段选中的段下标; Light=0, Dark=1, 与 `options()` 同序)。
     pub(crate) fn index(self) -> usize {
         match self {
             Self::Light => 0,
@@ -117,7 +117,7 @@ impl AppTheme {
         }
     }
 
-    /// 从索引构造 (Dropdown 用)。
+    /// 从索引构造 (主题分段 `Msg::SelectTheme` / config 解析用; 越界安全落到 Dark)。
     pub(crate) fn from_index(i: usize) -> Self {
         match i {
             0 => Self::Light,
@@ -125,7 +125,7 @@ impl AppTheme {
         }
     }
 
-    /// 选项列表 (Dropdown 用)。
+    /// 段文案列表 (主题分段控件按此建段; 顺序与 `index`/`from_index` 同源: 0=浅色, 1=深色)。
     pub(crate) fn options() -> Vec<String> {
         vec!["浅色".into(), "深色".into()]
     }

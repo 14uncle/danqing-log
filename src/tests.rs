@@ -2147,10 +2147,12 @@ fn toggle_expand_bumps_expand_rev_only_on_real_change() {
 
 #[test]
 fn clamp_top_bounds() {
-    assert_eq!(clamp_top(-5.0, 100), 0.0, "负数钳到 0");
-    assert_eq!(clamp_top(500.0, 100), 99.0, "越界钳到末行");
-    assert_eq!(clamp_top(42.5, 100), 42.5, "区间内不变 (保小数偏移)");
-    assert_eq!(clamp_top(3.0, 0), 0.0, "空文件归零");
+    // D2 改判 (2026-12-14): 参数从 `line_count` 换为**视觉底 max_top**
+    // (两界合并后的单一公式); 断言语义不变, 只换传参面。
+    assert_eq!(clamp_top(-5.0, 99.0), 0.0, "负数钳到 0");
+    assert_eq!(clamp_top(500.0, 99.0), 99.0, "越界钳到视觉底");
+    assert_eq!(clamp_top(42.5, 99.0), 42.5, "区间内不变 (保小数偏移)");
+    assert_eq!(clamp_top(3.0, 0.0), 0.0, "空文件归零");
 }
 
 /// `title_theme` 的六项必须**取自 `LogTheme`**, 不再手抄。
@@ -2363,7 +2365,7 @@ fn apply_filter_keeps_raw_query_for_display() {
     );
 }
 
-/// 模态键盘门禁 (2026-09-14 用户实机): 设置卡开着、卡内下拉未持焦时
+/// 模态键盘门禁 (2026-09-14 用户实机): 设置卡开着、卡内控件未持焦时
 /// 按 ↑↓, 卡底下的日志区滚动了。卡内控件经焦点路由消费、不经 `app.event`;
 /// 能到这里的都是无人认领的键，除 Esc (关卡) 外一律吞掉。
 #[test]
@@ -2896,10 +2898,13 @@ fn scroll_to_does_not_move_the_selection() {
 /// T17 回归锁：在底部**碰一下滚动条**不得静默脱掉 FOLLOW。
 ///
 /// 跟随态下 app 的 `top_row` 是 `count-1`, 而滚动条能表达的最大值是
-/// `count-可见行数` —— 两个口径差着 `可见行数 -1` 行。原先直接比
-/// `top < top_row`, 于是「在底部往下拖」也被判成「向上看」, ` · FOLLOW`
-/// 悄悄从底栏消失。修法：落到条底 (`at_bottom`) 时不参与这个判断、
-/// 往回拖仍照旧。**A/B 实证**: 去掉 `!at_bottom` 那一项，本测试第一段必红。
+/// `count-可见行数` —— 两个口径差着 `可见行数 -1` 行 (两界缝隙)。拖到条底
+/// (`at_bottom` 位 = 拇指触底) 必须读作「在底部」, 否则「在底部碰一下条」
+/// 会被判成离底、` · FOLLOW` 悄悄从底栏消失。现由落点谓词
+/// `at_bottom_now(hint)` 的 hint 位承担 (D2)。**A/B 实证**: 摘 hint 位，
+/// 本测试第一段必红 (build 轮 ||→&& 摘除红同效)。
+/// (bottom-clamp D2 后两界同值, 夹具 `max_top−10` 形态生产上不再由滚动条产生
+/// —— 本锁转为 hint 浮点防御位回归, 断言保持不动。)
 #[test]
 fn touching_the_scroll_bar_at_the_bottom_keeps_follow() {
     let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
@@ -2927,6 +2932,580 @@ fn touching_the_scroll_bar_at_the_bottom_keeps_follow() {
         at_bottom: false,
     });
     assert!(!app.follow, "往回拖须停止跟随");
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-live-tail-follow D1-A: fresh 打开落**底部** + 默认钉底跟随 (tail 语义 ——
+/// 日志排障默认看最新; 从头读 Home 一键)。落点在 expanded/sub_rows 清场**之后**
+/// (否则 display_count 吃旧展开图, 钉幽灵行 —— 次序陷阱同族)。
+/// A/B: apply_fresh 换回落顶 + `follow = false` → 三断言精确红。
+#[test]
+fn fresh_open_lands_at_bottom_and_follows() {
+    let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let cfg = temp_cfg_path("fresh-follow");
+    let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+    let out = OpenOutcome {
+        file: LogFile::open(&p).unwrap(),
+        schema: None,
+        incremental_hits: None,
+        rebuilt: false,
+        level_column: None,
+    };
+    app.apply_fresh(std::path::PathBuf::from("live.log"), out);
+    assert!(app.cur_follow(), "打开默认钉底跟随");
+    assert_eq!(app.cur_top(), app.max_top(), "落点 = 底部");
+    assert_eq!(app.cur_selected(), 9, "选中末行 (10 行文件)");
+    std::fs::remove_file(&p).ok();
+    std::fs::remove_file(&cfg).ok();
+    std::fs::remove_file(cfg.with_extension("state.json")).ok();
+}
+
+/// SPEC-live-tail-follow D2: **回底重钉** —— 滚轮/滚动条回到尾部即恢复跟随
+/// (旧行为只脱不钉, 「滚到底」永远追不上 = 论坛反馈原句)。hint 补两界缝隙
+/// (条底 = count−可见行 < app 底 = count−1)。A/B: 摘 ScrollRows/ScrollTo 的
+/// sync_follow → 前两腿精确红。
+#[test]
+fn scroll_back_to_bottom_reengages_follow() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+
+    // 腿1: 滚轮一路滚到底 → 重钉
+    app.follow = false;
+    app.top_row = 100.0;
+    app.update(Msg::ScrollRows(250.0));
+    assert_eq!(app.cur_top(), app.max_top(), "滚轮落到数值底");
+    assert!(app.follow, "滚轮回底重钉");
+
+    // 腿2: 拖滚动条到条底 (几何 hint, 比 max_top 小 10) → 同样重钉
+    app.follow = false;
+    app.top_row = 100.0;
+    app.update(Msg::ScrollTo {
+        top: app.max_top() - 10.0,
+        at_bottom: true,
+    });
+    assert!(app.follow, "拖到条底重钉 (hint 补两界缝隙)");
+
+    // 对照: 没到底不重钉 (只在真落底时生效)
+    app.follow = false;
+    app.top_row = 100.0;
+    app.update(Msg::ScrollTo {
+        top: 150.0,
+        at_bottom: false,
+    });
+    assert!(!app.follow, "没到底不重钉");
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-live-tail-follow D2: 导航离开底部 = 脱钉, 之后的追加**不得把看命中的
+/// 人拽回底部** (旧实现搜索跳转不触碰 follow —— 默认跟开启后跳中部看命中,
+/// 新行一来就被拽走)。A/B: 摘 jump_to_file_line 的 sync_follow → 第一腿红。
+#[test]
+fn search_jump_away_unfollows_and_append_does_not_yank() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p1 = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p1).unwrap());
+    app.has_file = true;
+    app.levels_pending = true; // 计数不进本锁 (注入惯例, 同 apply_appended 族)
+    app.level_counts = Arc::new(LevelCounts::default());
+    app.follow = true;
+    app.top_row = app.max_top();
+
+    app.jump_to_file_line(50);
+    assert!(!app.follow, "跳中部命中脱钉");
+    let top_after_jump = app.cur_top();
+    assert!(top_after_jump < app.max_top(), "落点在中部 (前置)");
+
+    // 追加不得拽回: 喂 apply_appended (多一行的新快照, 注入惯例)
+    let mut grown = body.clone();
+    grown.push_str("line 300\n");
+    let p2 = temp_log(grown.as_bytes());
+    let f2 = LogFile::open(&p2).unwrap();
+    app.apply_appended(f2, None);
+    assert_eq!(
+        app.cur_top(),
+        top_after_jump,
+        "追加不得把看命中的人拽回底部"
+    );
+    std::fs::remove_file(&p1).ok();
+    std::fs::remove_file(&p2).ok();
+}
+
+/// SPEC-live-tail-follow D2: GotoStart 落顶 = 离底 → 脱钉 (Home 一键回开头,
+/// 不该还被追加拽到底)。A/B: 摘 GotoStart 的 sync_follow → 精确红。
+#[test]
+fn goto_start_unfollows() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.update(Msg::GotoStart);
+    assert!(!app.follow, "Home 回顶脱钉");
+    assert_eq!(app.cur_top(), 0.0);
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-live-tail-follow D2: 过滤族落点 = 回顶 → 脱钉 (清过滤/回全量同一纪律;
+/// 想继续追过滤结果: 滚到底即重钉 —— 规则一致语义)。
+/// A/B: 摘两处 sync_follow → 各腿红。
+#[test]
+fn filter_landings_unfollow() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+
+    // 腿1: Esc 清过滤
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.clear_filter();
+    assert!(!app.follow, "清过滤落顶脱钉");
+
+    // 腿2: Enter 空查询 = 回全量
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.apply_filter(String::new());
+    assert!(!app.follow, "回全量落顶脱钉");
+
+    // 腿3: 过滤作业交卷 (直喂 land_filter_result, 注入惯例不起线程)
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.land_filter_result(FilterOutcome {
+        lines: vec![0, 1],
+        elapsed: std::time::Duration::from_millis(1),
+    });
+    assert!(!app.follow, "过滤交卷落顶脱钉");
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-live-tail-follow D2 rebuild 适配 (单文件): 轮转/截断重建**在跟 → 钉底
+/// 保持** (live-tail 遇 logrotate 不断跟); 非跟随照旧落顶 (现状)。
+/// A/B: 摘 apply_rebuild 的在跟钉底分支 → 第一腿红。
+#[test]
+fn rebuild_keeps_follow_and_pins_tail() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let cfg = temp_cfg_path("rebuild-follow");
+    let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+    let out_of = |p: &std::path::Path| OpenOutcome {
+        file: LogFile::open(p).unwrap(),
+        schema: None,
+        incremental_hits: None,
+        rebuilt: true,
+        level_column: None,
+    };
+    let p1 = temp_log(body.as_bytes());
+    app.file = Arc::new(LogFile::open(&p1).unwrap());
+    app.has_file = true;
+
+    // 腿1: 在跟 → 重建后钉底且保持跟随
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.apply_rebuild(std::path::Path::new("live.log"), out_of(&p1));
+    assert!(app.cur_follow(), "在跟 → 重建后保持跟随");
+    assert_eq!(app.cur_top(), app.max_top(), "在跟 → 重建后钉底");
+
+    // 对照: 非跟随 → 照旧落顶, 不复活跟随
+    app.follow = false;
+    app.top_row = 100.0;
+    app.apply_rebuild(std::path::Path::new("live.log"), out_of(&p1));
+    assert!(!app.cur_follow(), "非跟随重建不复活跟随");
+    assert_eq!(app.cur_top(), 0.0, "非跟随重建照旧落顶");
+    std::fs::remove_file(&p1).ok();
+    std::fs::remove_file(&cfg).ok();
+    std::fs::remove_file(cfg.with_extension("state.json")).ok();
+}
+
+/// SPEC-live-tail-follow D2 判据矩阵: `at_bottom_now` = hint || top >= max_top
+/// (2×2)。判定单点化的边界锁 —— hint 补「条底 ≠ app 底」两界缝隙就占右上格。
+/// A/B: 谓词拆回散落判定 → 立编译失败/行为红 (判定只住一处的物理保证)。
+#[test]
+fn at_bottom_judgment_matrix() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    // 数值底 (top = max_top): 无 hint 也判底
+    app.top_row = app.max_top();
+    assert!(app.at_bottom_now(false), "数值底: 无 hint 判底");
+    assert!(app.at_bottom_now(true), "数值底: hint 同判底");
+    // 离底 (中部): 无 hint 判非底; hint (拇指触底) 判底 —— 两界缝隙就在这格
+    app.top_row = 100.0;
+    assert!(!app.at_bottom_now(false), "中部无 hint 判非底");
+    assert!(app.at_bottom_now(true), "hint 补两界缝隙");
+    std::fs::remove_file(&p).ok();
+}
+
+/// review 并账锁 (红队#1): 合并态落单文件过滤交卷 —— 落点**直写 single 字段**,
+/// 合并视口/跟随零触碰 (旧: 路由写入把合并 top 拽 0、踩死 m.follow; 同 tick
+/// 双就绪与合并会话恢复两场景近确定性)。A/B: 落点换回 set_top/sync_follow
+/// 路由 → top/跟随双红。
+#[test]
+fn filter_landing_in_merge_writes_single_view_only() {
+    let (mut app, cur, a, b) = merge_fixture("m-fland");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    let m_top = app.merge.as_ref().unwrap().top_row;
+    app.land_filter_result(FilterOutcome {
+        lines: vec![0],
+        elapsed: std::time::Duration::from_millis(1),
+    });
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.top_row, m_top, "合并视口不动");
+    assert!(m.follow, "合并跟随不被单文件交卷踩死");
+    assert!(!app.follow, "单文件字段直写脱钉");
+    assert_eq!(
+        app.filtered.as_ref().map(|v| v.len()),
+        Some(1),
+        "簿记照落 (filtered 写入)"
+    );
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (红队#2): 点行选中 = 读意图 → 脱钉; 随后的追加**不得**把选中
+/// 拽到末行 (旧: 默认跟随下 250ms 内的追加即改写 selected, Ctrl+C 错行)。
+/// A/B: 摘 Msg::Select 的脱钉 → selected 断言红。
+#[test]
+fn clicking_a_row_stops_follow_so_append_keeps_the_selection() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p1 = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p1).unwrap());
+    app.has_file = true;
+    app.levels_pending = true;
+    app.level_counts = Arc::new(LevelCounts::default());
+    app.follow = true;
+    app.top_row = app.max_top();
+
+    app.update(Msg::Select(5));
+    assert!(!app.follow, "点行脱钉 (读意图)");
+    assert_eq!(app.cur_selected(), 5);
+
+    let mut grown = body.clone();
+    grown.push_str("line 300\n");
+    let p2 = temp_log(grown.as_bytes());
+    let f2 = LogFile::open(&p2).unwrap();
+    app.apply_appended(f2, None);
+    assert_eq!(app.cur_selected(), 5, "追加不得拽走用户点选的行");
+    std::fs::remove_file(&p1).ok();
+    std::fs::remove_file(&p2).ok();
+}
+
+/// review 并账锁 (红队#3): 手动脱钉后, ≤1 行结果集的过滤交卷**不得**把 FOLLOW
+/// 重新点燃 (旧: 谓词 top>=max_top 在 0/1 行显示集上恒真 → 反钉, 顶 D3)。
+/// A/B: 意图回顶类改回谓词 → 精确红。
+#[test]
+fn single_hit_filter_landing_keeps_manual_unfollow() {
+    let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.follow = false; // 用户手动脱钉
+
+    app.land_filter_result(FilterOutcome {
+        lines: vec![0],
+        elapsed: std::time::Duration::from_millis(1),
+    });
+    assert_eq!(app.display_count(), 1, "单命中结果集 (退化形态前置)");
+    assert!(!app.follow, "退化落点不得重新点燃跟随");
+    assert_eq!(app.cur_top(), 0.0);
+    std::fs::remove_file(&p).ok();
+}
+
+/// review 并账锁 (红队#4/五轴#3): 重建 job 在途期间用户已进合并 —— 交卷只换
+/// 文件做簿记, 合并视口/跟随零触碰 (旧: 路由落点把合并视口钉尾或清 0)。
+/// A/B: 摘 merge 守卫 → top/selected 双红。
+#[test]
+fn rebuild_landing_in_merge_leaves_merge_view_alone() {
+    let (mut app, cur, a, b) = merge_fixture("m-rebuild-guard");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    // 人为挪走合并落点, 让「守卫是否生效」可见
+    {
+        let m = app.merge.as_mut().unwrap();
+        m.top_row = 3.0;
+        m.selected = 2;
+    }
+    let out = OpenOutcome {
+        file: LogFile::open(&a).unwrap(),
+        schema: None,
+        incremental_hits: None,
+        rebuilt: true,
+        level_column: None,
+    };
+    let new_count = out.file.line_count();
+    app.apply_rebuild(std::path::Path::new("rotated.log"), out);
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.top_row, 3.0, "合并视口不被单文件重建落点踩");
+    assert_eq!(m.selected, 2, "合并选中不被踩");
+    assert!(m.follow, "合并跟随保持");
+    assert_eq!(app.file.line_count(), new_count, "簿记照落 (单文件已换)");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (五轴#1): 合并追踪交卷跳行 = 意图类导航 → 脱合并跟随
+/// (直写点 m.top_row 不经 set_top, 审计表按 set_top 盘点必漏; 不修的话下一波
+/// 合流「钉尾覆盖锚定」把追踪中的用户拽回尾)。
+#[test]
+fn merge_trace_jump_unfollows() {
+    use danqing_log::merge_view::TraceOutcome;
+    let (mut app, cur, a, b) = merge_fixture("m-trace-unfollow");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    // anchor (0,2) = c2 = 时间线位 7; hits 与 sources 同序 (3 源)
+    app.apply_trace_outcome(TraceOutcome {
+        hits: vec![vec![2], vec![], vec![]],
+        scanned: vec![3, 3, 3],
+        value: "c2".into(),
+        anchor: (0, 2),
+        elapsed: std::time::Duration::ZERO,
+    });
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.trace.as_deref(), Some("c2"), "追踪落地 (前置)");
+    // 追踪重建过滤掩码 → 落点是**过滤视图**位 (1 命中 → 位 0, 恰是 ≤1 行
+    // 退化形态 —— 意图类无条件脱钉在这里也成立)。
+    assert!(!m.follow, "追踪跳行须脱合并跟随");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (五轴#2): 合并态跳书签 = 意图类导航 → 脱合并跟随; 位次后缀
+/// 不被 refresh 冲掉 (修法次序: refresh 在 set_status 之前 —— 家族①)。
+#[test]
+fn merge_bookmark_jump_unfollows_and_keeps_rank_suffix() {
+    let (mut app, cur, a, b) = merge_fixture("m-bm-unfollow");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    app.merge.as_mut().unwrap().toggle_bookmark(1, 1, 256); // 位 3
+    app.goto_next_bookmark(); // 从尾 (8) 环绕到 3
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.selected, 3, "跳到位 3 (前置)");
+    assert!(!m.follow, "跳书签须脱合并跟随");
+    assert!(
+        app.status.contains("书签 1/1"),
+        "位次后缀不被 refresh 冲掉: {}",
+        app.status
+    );
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (红队#5/红队#2 同族): 展开 = 读意图 → 脱钉; 折叠后行集骤减
+/// → top 钳回真底 (旧: 不夹 top, 跟随态下折叠出列表空白 + FOLLOW 还亮着)。
+/// A/B: 摘钳制 → top 越界红; 摘脱钉 → follow 红。
+#[test]
+fn collapse_clamps_top_and_expand_unfollows() {
+    let p = temp_log(b"{\"a\":{\"b\":1,\"c\":2}}\n{}\n");
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+
+    // 展开 → 脱钉
+    app.follow = true;
+    app.top_row = app.max_top();
+    app.toggle_expand(0);
+    assert!(app.display_count() > 2, "展开后行集变大 (前置)");
+    assert!(!app.follow, "展开 (读子行) 须脱钉");
+
+    // 在底跟随后折叠 → top 钳回真底
+    app.follow = true;
+    app.top_row = app.max_top(); // 展开态底 (行集最大)
+    app.toggle_expand(0); // 折叠: 行集骤减 → 旧 top 越界
+    assert_eq!(app.display_count(), 2);
+    assert!(
+        app.cur_top() <= app.max_top(),
+        "折叠后 top 须钳回真底 (不留空白): top={} max={}",
+        app.cur_top(),
+        app.max_top()
+    );
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-bottom-clamp D2: 短文件 (count ≤ 可见行) 打开整页可见 —— 探针 30、10 行
+/// → max_top=0, 落 0 且 FOLLOW 在 (原验收 9 的「末行顶首行」形态消失)。
+/// A/B: max_top 换回 count−1 → top 9 精确红。
+#[test]
+fn short_file_opens_full_page_and_follows() {
+    let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let cfg = temp_cfg_path("bottom-clamp-short");
+    let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+    app.viewport
+        .store(30_000, std::sync::atomic::Ordering::Relaxed);
+    let out = OpenOutcome {
+        file: LogFile::open(&p).unwrap(),
+        schema: None,
+        incremental_hits: None,
+        rebuilt: false,
+        level_column: None,
+    };
+    app.apply_fresh(std::path::PathBuf::from("live.log"), out);
+    assert_eq!(app.max_top(), 0.0, "短文件视觉底 = 0 (整页可见)");
+    assert_eq!(app.cur_top(), 0.0, "落点 = 顶 (全内容可见)");
+    assert!(app.cur_follow(), "follow 仍在");
+    std::fs::remove_file(&p).ok();
+    std::fs::remove_file(&cfg).ok();
+    std::fs::remove_file(cfg.with_extension("state.json")).ok();
+}
+
+/// SPEC-bottom-clamp D2: 视觉贴底 —— 探针 30、100 行, 跟随钉 70 (旧口径 99);
+/// 贴底位上滚第一格即动 (旧口径下前 `visible−1` 格是视觉死区: 计数在走、
+/// 屏幕不动)。A/B: max_top 换回 count−1 → 两条断言双红。
+#[test]
+fn follow_pins_visual_bottom_and_wheel_moves_first_notch() {
+    let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.viewport
+        .store(30_000, std::sync::atomic::Ordering::Relaxed);
+    app.follow = true;
+    app.update(Msg::GotoEnd); // 钉底: 视觉底 = 100 − 30
+    assert_eq!(app.cur_top(), 70.0, "跟随钉视觉底 (count − visible)");
+    app.update(Msg::ScrollRows(-1.0));
+    assert_eq!(app.cur_top(), 69.0, "贴底上滚第一格即动 (无视觉死区)");
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-bottom-clamp D2: tick 每帧钳 top 到视觉底 —— **扩窗**使 max_top 收缩时
+/// 一帧内自愈 (不靠输入事件; 不钳的话 top 悬在越界位, 画面露白直到下次滚动)。
+/// A/B: 摘 tick 钳 → top 恒 90 精确红。
+#[test]
+fn tick_clamps_top_after_viewport_grows() {
+    let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.viewport
+        .store(10_000, std::sync::atomic::Ordering::Relaxed);
+    app.follow = true;
+    app.update(Msg::GotoEnd); // 可见 10 行 → 钉 90
+    assert_eq!(app.cur_top(), 90.0, "前置: 钉视觉底");
+    // 扩窗: 可见 10 → 30 行, max_top 90 → 70, top 一时越界
+    app.viewport
+        .store(30_000, std::sync::atomic::Ordering::Relaxed);
+    app.tick(&AnimationCtx::new(
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+    ));
+    assert_eq!(app.cur_top(), 70.0, "tick 一帧钳到新视觉底");
+    assert!(app.follow, "钳只动 top, follow 保持");
+    // follow 缩窗腿 (review 红队#1): 跟随态缩窗 → **重钉新视觉底**, 尾部不离
+    // 视口 (只钳扩窗方向的话 top 卡在旧底, 最新行滚出视口且静态文件永不恢复)。
+    app.follow = true;
+    app.top_row = 70.0;
+    app.viewport
+        .store(10_000, std::sync::atomic::Ordering::Relaxed); // 缩窗: max 70 → 90
+    app.tick(&AnimationCtx::new(
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+    ));
+    assert_eq!(app.cur_top(), 90.0, "跟随缩窗重钉新视觉底 (尾部不离视口)");
+    assert!(app.follow, "跟随保持");
+    // 非跟随缩窗腿: max 变大 → top 不动 (离底读者不被挪)
+    app.follow = false;
+    app.top_row = 50.0;
+    app.viewport
+        .store(20_000, std::sync::atomic::Ordering::Relaxed); // 可见 10 → 20: max 90 → 80
+    app.tick(&AnimationCtx::new(
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+    ));
+    assert_eq!(app.cur_top(), 50.0, "非跟随缩窗 top 不动");
+    std::fs::remove_file(&p).ok();
+}
+
+/// SPEC-bottom-clamp D3: 合并跟随钉**视觉底** —— 9 行时间线、探针 5 行 → 入口
+/// 钉 `m.top_row == 4` (旧: `row_count−1 = 8`, 末行顶格 + 下方留白)。
+/// A/B: 摘 MergeState 镜像 / 还原 pin_tail → 8 精确红。
+#[test]
+fn merge_follow_pin_lands_visual_bottom() {
+    let (mut app, cur, a, b) = merge_fixture("m-visual-pin");
+    open_single(&mut app, &cur);
+    app.viewport
+        .store(5_000, std::sync::atomic::Ordering::Relaxed);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.row_count(), 9, "夹具时间线 9 行 (前置)");
+    assert!(m.follow, "入口默认跟随 (前置)");
+    assert_eq!(m.top_row, 4.0, "钉视觉底 (9 − 可见 5)");
+    assert_eq!(m.selected, 8, "选中仍末行 (选中 ≠ 落点)");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (五轴#3/红队#5): tick 逐帧把视口镜像写进合并 bundle ——
+/// resize 后 `append_source` 的 follow 钉尾须用**新**可见行数 (入口钩只写一次,
+/// 不续写则追加沿旧值钉 tail, 每拍露白闪烁)。
+/// A/B: 摘 tick 镜像 → 追加沿入口值 3 钉 → top 7 而非 5, 精确红。
+#[test]
+fn merge_tail_append_pins_visual_bottom_after_viewport_change() {
+    let (mut app, cur, a, b) = merge_fixture("m-mirror-tick");
+    open_single(&mut app, &cur);
+    app.viewport
+        .store(3_000, std::sync::atomic::Ordering::Relaxed);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    // resize: 可见 3 → 5 行 (max_top 收缩), tick 重写镜像
+    app.viewport
+        .store(5_000, std::sync::atomic::Ordering::Relaxed);
+    app.tick(&AnimationCtx::new(
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+    ));
+    {
+        use std::io::Write;
+        let mut w = std::fs::OpenOptions::new().append(true).open(&cur).unwrap();
+        w.write_all(b"2026-09-27T00:00:09Z INFO c3\n").unwrap();
+    }
+    app.poll_growth();
+    let m = app.merge.as_ref().unwrap();
+    assert_eq!(m.row_count(), 10, "新行合流 (前置)");
+    assert_eq!(m.top_row, 5.0, "钉新视觉底 (10 − 可见 5)");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// review 并账锁 (红队#2): 短文件 (整页可见) 上滚动**不得**把手动脱钉重新点燃
+/// (count ≤ 可见行时谓词恒真; 滚一下画面不动却静默开 FOLLOW, 涨过一屏后每次
+/// 追加把读者从第 1 行拽回尾部, 选中也随之改 —— 顶 D3)。
+/// A/B: 摘「真滚动 / 显示集溢视口」闸 → 精确红。
+#[test]
+fn wheel_on_short_file_keeps_manual_unfollow() {
+    let body: String = (0..5).map(|i| format!("line {i}\n")).collect();
+    let p = temp_log(body.as_bytes());
+    let mut app = LogApp::new_empty();
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.viewport
+        .store(30_000, std::sync::atomic::Ordering::Relaxed); // 5 行整页可见
+    app.follow = false; // 用户手动脱钉 (如 Home 读第 1 行)
+    app.update(Msg::ScrollRows(1.0)); // 习惯性滚一下 (画面不动)
+    assert!(!app.follow, "整页可见文件上滚动不得重燃 FOLLOW");
+    app.update(Msg::ScrollRows(-1.0));
+    assert!(!app.follow, "上滚同规");
     std::fs::remove_file(&p).ok();
 }
 
@@ -3156,23 +3735,46 @@ fn toast_gets_the_click_before_modal_popover() {
     let size = tree.layout(Constraints::tight(area.size), &mut texts);
     tree.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
 
-    let click = Event::MouseInput {
-        button: MouseButton::Left,
-        pressed: true,
-        // 水平窗中 (toast 水平居中，中点必落在其上); y 见函数头同源声明。
-        position: Point::new(640.0, 800.0 - crate::view::STATUS_HEIGHT - 8.0 - 18.0),
-    };
+    let p = Point::new(640.0, 800.0 - crate::view::STATUS_HEIGHT - 8.0 - 18.0);
     let mut msgs = MsgQueue::new();
-    let result = tree.event(&click, area, &mut msgs);
+    let press = tree.event(
+        &Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: p,
+        },
+        area,
+        &mut msgs,
+    );
     assert_eq!(
-        result,
+        press,
         EventResult::Consumed,
-        "toast 命中须消费 (弹层收不到)"
+        "toast 按下须消费 (弹层收不到)"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::DismissNotice))),
+        "按下当帧不关 toast (press→release)"
+    );
+    let release = tree.event(
+        &Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: p,
+        },
+        area,
+        &mut msgs,
+    );
+    assert_eq!(
+        release,
+        EventResult::Consumed,
+        "toast 抬起须消费 (弹层收不到)"
     );
     assert!(
         msgs.iter()
             .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::DismissNotice))),
-        "点击 toast 须出 DismissNotice"
+        "点击 toast 抬起须出 DismissNotice"
     );
     assert!(
         !msgs
@@ -3254,7 +3856,7 @@ fn settings_modal_does_not_leak_global_keys_behind_the_card() {
         assert!(leaked.is_empty(), "{name} 穿透了设置卡：{leaked}");
     }
     // **反向对照 —— 本测试第一版缺的就是这半边，于是漏掉了一个 Critical**:
-    // 卡内控件 (主题下拉 / 侧栏开关 / 关闭钮) 全靠**焦点分发**收键，而框架在
+    // 卡内控件 (主题分段 / 侧栏开关 / 关闭钮) 全靠**焦点分发**收键，而框架在
     // `app_key_filter` 返回 `Some` 时直接 return、不再分发 (`handler.rs:436-441`)。
     // 所以非全局键**必须**放行 (`None`), 否则卡内键盘全死 —— 而上一段
     // 「不该发生的副作用没发生」是**看不出**这一点的 (吞得越多它越绿)。
@@ -3266,9 +3868,9 @@ fn settings_modal_does_not_leak_global_keys_behind_the_card() {
         alt: false,
     };
     for (name, ev) in [
-        ("↓ (下拉导航)", plain(Key::Named(NamedKey::ArrowDown))),
+        ("←/→ (分段导航)", plain(Key::Named(NamedKey::ArrowLeft))),
         (
-            "Enter (下拉选中 / 关闭钮)",
+            "Enter (分段当前项 / 关闭钮)",
             plain(Key::Named(NamedKey::Enter)),
         ),
         ("Space (侧栏开关)", plain(Key::Named(NamedKey::Space))),
@@ -3500,12 +4102,17 @@ fn merge_switches_workspace_and_preserves_single_state() {
     let m = app.merge.as_ref().unwrap();
     assert_eq!(m.sources.len(), 3, "当前文件主源 + 两追加");
     assert_eq!(m.row_count(), 9);
-    assert_eq!(m.top_row, 0.0);
+    // D4① 改判 (2026-12-13): 进合并现默认钉尾跟随 —— top/选中落时间线尾。
+    assert_eq!(m.top_row, (m.row_count() - 1) as f64);
     // Single 现场冻结原值 (D4 互不丢状态)
     assert_eq!(app.selected, 2);
     assert_eq!(app.top_row, 1.0);
     assert!(app.bookmarks.contains(&1));
-    assert_eq!(app.cur_selected(), 0, "访问器读 merge bundle");
+    assert_eq!(
+        app.cur_selected(),
+        m.row_count() - 1,
+        "访问器读 merge bundle (D4① 钉尾后 = 尾行)"
+    );
     app.update(Msg::ExitMerge);
     assert_eq!(app.workspace, Workspace::Single);
     assert_eq!(app.cur_selected(), 2, "退出后访问器路由回 Single");
@@ -3606,6 +4213,12 @@ fn follow_key_in_merge_toggles_merge_follow_only() {
     let (mut app, cur, a, b) = merge_fixture("follow");
     open_single(&mut app, &cur);
     apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    // D4① 改判 (2026-12-13): 入口现默认跟随 → 先解除回旧起点, 再验 f 开关语义。
+    app.toggle_follow();
+    assert!(
+        !app.merge.as_ref().unwrap().follow,
+        "前置: 解除入口默认跟随"
+    );
     app.toggle_follow();
     assert!(!app.follow, "单文件 follow 不动 (D4)");
     assert!(app.merge.as_ref().unwrap().follow, "合并 follow 接通 (T7)");
@@ -3616,6 +4229,87 @@ fn follow_key_in_merge_toggles_merge_follow_only() {
     );
     app.toggle_follow();
     assert!(!app.merge.as_ref().unwrap().follow, "再按解除");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// SPEC-live-tail-follow D4①: **首次进合并默认钉尾跟随** —— 时间线尾 = 最新事件,
+/// live 合并开箱即跟 (单文件 D1-A 同语义)。加/减源重建不走这条 (carry 保位,
+/// 在跟才钉 —— 见 `merge_rebuild_with_follow_pins_tail_keeps_follow`)。
+/// A/B: 摘 apply_merge_outcome 里的默认钉尾块 → follow/top 双红。
+#[test]
+fn merge_entry_pins_tail_and_follows() {
+    let (mut app, cur, a, b) = merge_fixture("m-entry-pin");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    let m = app.merge.as_ref().unwrap();
+    assert!(m.follow, "进合并默认跟随");
+    assert_eq!(m.top_row, (m.row_count() - 1) as f64, "默认钉时间线尾");
+    assert_eq!(m.selected, m.row_count() - 1, "选中随钉尾");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// SPEC-live-tail-follow D4②: 合并态上滚**脱合并跟随** —— 修复「合并滚动从不
+/// 脱钉」(旧实现读写单文件 `self.follow`, 合并滚动毫无反应, 跟进中上滚照样被
+/// 新行拽回)。A/B: 把 ScrollRows 的路由读写换回 `self.follow` → 本锁红
+/// (m.follow 纹丝不动)。
+#[test]
+fn merge_scroll_unfollows_merge_follow_only() {
+    let (mut app, cur, a, b) = merge_fixture("m-scroll-unfollow");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    app.update(Msg::ScrollRows(-1.0));
+    let m = app.merge.as_ref().unwrap();
+    assert!(!m.follow, "上滚须脱合并跟随");
+    assert!(!app.follow, "单文件 follow 不动 (D4)");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// SPEC-live-tail-follow D4③: 合并态 End = 钉合并尾 + 开**合并**跟随, 单文件
+/// follow 不得被串开 (旧实现 GotoEnd 直写 `self.follow` —— 合并态按 End 会把
+/// 单文件跟随误开, 退出合并后突现「· FOLLOW」)。A/B: 换回直写 → 双红。
+#[test]
+fn goto_end_in_merge_does_not_touch_single_follow() {
+    let (mut app, cur, a, b) = merge_fixture("m-end-flag");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    // 先解除 (入口默认跟随), 造「按 End 恢复」的起点
+    app.toggle_follow();
+    assert!(!app.merge.as_ref().unwrap().follow, "前置: 合并跟随已解除");
+    app.update(Msg::GotoEnd);
+    let m = app.merge.as_ref().unwrap();
+    assert!(m.follow, "End 须开合并跟随");
+    assert!(!app.follow, "单文件 follow 不得串开");
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+/// SPEC-live-tail-follow D2 rebuild 适配 (合并侧): 重建 (加/减源) 前在跟 →
+/// 重建后钉尾且保持跟随 (钉尾覆盖 carry 选中 —— 与追加同「钉尾覆盖锚定」语义);
+/// 非跟随态照旧 carry 保位 (既有锁 `rebuild_reapply_carries_bookmarks_hidden_and_selection`)。
+/// A/B: 摘 apply_merge_outcome 的在跟钉尾块 → selected 断言红。
+#[test]
+fn merge_rebuild_with_follow_pins_tail_keeps_follow() {
+    let (mut app, cur, a, b) = merge_fixture("m-rebuild-pin");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert!(app.merge.as_ref().unwrap().follow, "入口默认跟随 (前置)");
+    app.merge.as_mut().unwrap().selected = 0; // 人为挪走, 造「重建要不要钉回」的分岔
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    let m = app.merge.as_ref().unwrap();
+    assert!(m.follow, "在跟 → 重建后保持跟随");
+    assert_eq!(
+        m.selected,
+        m.row_count() - 1,
+        "在跟 → 重建后钉尾 (覆盖 carry 选中)"
+    );
     std::fs::remove_file(&cur).ok();
     std::fs::remove_file(&a).ok();
     std::fs::remove_file(&b).ok();
@@ -3637,6 +4331,10 @@ fn rebuild_reapply_carries_bookmarks_hidden_and_selection() {
     // 选中打在可见源 2 (b) —— 掩码索引里找得回才有意义。
     {
         let m = app.merge.as_mut().unwrap();
+        // D4① 改判 (2026-12-13): 入口现默认钉尾跟随; 本锁验**非跟随**的 carry
+        // 保位语义 → 显式脱钉 (在跟的重建钉尾另锁
+        // `merge_rebuild_with_follow_pins_tail_keeps_follow`)。
+        m.follow = false;
         m.selected = m.position_of(2, 1).unwrap();
         m.toggle_bookmark(1, 1, 256);
     }
@@ -4282,6 +4980,12 @@ fn merge_follow_pins_timeline_tail() {
     let (mut app, cur, a, b) = merge_fixture("mrg-follow");
     open_single(&mut app, &cur);
     apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    // D4① 改判 (2026-12-13): 入口现默认跟随 → 先解除回旧起点, 本锁照旧验 f 钉尾。
+    app.toggle_follow();
+    assert!(
+        !app.merge.as_ref().unwrap().follow,
+        "前置: 解除入口默认跟随"
+    );
     app.merge.as_mut().unwrap().selected = 0;
     press(&mut app, Key::Character("f".to_string()));
     let m = app.merge.as_ref().unwrap();
@@ -4748,6 +5452,9 @@ fn append_source_keeps_selection_on_same_row() {
     let (mut app, cur, a, b) = merge_fixture("t9-anchor");
     open_single(&mut app, &cur);
     apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    // D4① 改判 (2026-12-13): 入口现默认钉尾跟随; 本锁验**非跟随**的选中锚定
+    // 语义 → 显式脱钉 (追加的「钉尾覆盖锚定」另锁在 merge_view 测试区)。
+    app.merge.as_mut().unwrap().follow = false;
     // fixture 归并序：c0 a0 b0 a1 b1 b2 c1 c2 a2 —— 位 7 = (源 0, 行 2)
     app.merge.as_mut().unwrap().selected = 7;
     {
@@ -4812,4 +5519,272 @@ fn merge_large_growth_routes_to_rebuild_not_incremental() {
     std::fs::remove_file(&cur).ok();
     std::fs::remove_file(&a).ok();
     std::fs::remove_file(&b).ok();
+}
+
+// ─── SPEC-live-tail-liveness T1: 心跳秒表 ───
+
+/// 秒表格式: 累计运行时长 → HH:MM:SS; 超 24h 小时位继续涨 (不换日)。
+#[test]
+fn heartbeat_clock_formats_running_time() {
+    use crate::app_status::heartbeat_text;
+    assert_eq!(heartbeat_text(0), "00:00:00");
+    assert_eq!(heartbeat_text(59), "00:00:59");
+    assert_eq!(heartbeat_text(3661), "01:01:01");
+    assert_eq!(heartbeat_text(86_399), "23:59:59");
+    assert_eq!(
+        heartbeat_text(90_061),
+        "25:01:01",
+        "超 24h 不换日 —— 它度量进程活了多久, 不是日期"
+    );
+}
+
+/// D2 核心锁: 秒表只在跟随态出现, 且**秒变才刷**。
+///
+/// A/B (build 轮实测): 摘掉 `heartbeat_tick` 里的 `refresh_status` 调用,
+/// 第二段的「秒表前进」断言精确红 —— 底栏停在旧秒。
+///
+/// **节流用哨兵串锁** (review 并账): 「同秒串内容不变」是弱断言 —— 每帧重建
+/// 产出的串本来也长一样, 摘掉早退照样绿。先写入哨兵再同秒 tick, 断言哨兵还在,
+/// 才是真锁: 摘掉 `sec == heartbeat_sec` 早退 → 哨兵被整串重建覆盖 → 红。
+#[test]
+fn heartbeat_ticks_forward_only_while_following() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-core")));
+    let t0 = std::time::Instant::now();
+    // 非跟随: 秒表值照常推进, 但底栏不出现
+    app.heartbeat_tick(t0, Duration::from_secs(12));
+    assert!(
+        !app.status.contains("FOLLOW") && !app.status.contains("00:00:12"),
+        "非跟随不给心跳: {}",
+        app.status
+    );
+    // 跟随: 下一次秒变即挂上
+    app.follow = true;
+    app.heartbeat_tick(t0, Duration::from_secs(13));
+    assert!(
+        app.status.contains("FOLLOW 00:00:13"),
+        "跟随态挂心跳: {}",
+        app.status
+    );
+    // 同秒早退: 哨兵串必须原样保留 (摘早退 → refresh_status 覆盖哨兵 → 红)
+    app.status = "SENTINEL-SAME-SEC".into();
+    app.heartbeat_tick(t0 + Duration::from_millis(400), Duration::from_secs(13));
+    assert_eq!(app.status, "SENTINEL-SAME-SEC", "同秒不得重建底栏串");
+    // 秒变 → 重建, 哨兵被正常串替换且秒表前进
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(14));
+    assert!(app.status.contains("00:00:14"), "秒表前进: {}", app.status);
+    // 非跟随门禁: 换秒也不刷 (摘门禁 → 哨兵被覆盖 → 红)
+    app.follow = false;
+    app.status = "SENTINEL-UNFOLLOW".into();
+    app.heartbeat_tick(t0 + Duration::from_secs(2), Duration::from_secs(15));
+    assert_eq!(app.status, "SENTINEL-UNFOLLOW", "非跟随不得重建底栏串");
+    // 正常刷新下心跳段随 FOLLOW 一起消失
+    app.refresh_status();
+    assert!(
+        !app.status.contains("00:00:15"),
+        "非跟随不留心跳: {}",
+        app.status
+    );
+}
+
+/// D2 闸 (review 并账): 常驻错误态期间心跳**不得**刷底栏。
+///
+/// P27 用户裁定「错误常驻红, 不自己消失」—— 本批给 tick 装上每秒一次的
+/// `refresh_status` 后，若不设闸, 「正则无效」在默认跟随态下 1 秒内自己变回
+/// 常态串。A/B: 摘 `heartbeat_may_refresh` 闸 → 本测试红 (错误串被覆盖)。
+#[test]
+fn heartbeat_does_not_erase_persistent_error_status() {
+    let p = temp_log(b"alpha\nbeta\n");
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-err")));
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.path = p.clone();
+    app.follow = true;
+    // 真路径: 搜索栏输非法正则 → set_status_error
+    app.apply_search("(".into());
+    assert!(app.status_error, "前置: 无效正则进常驻错误态");
+    assert!(app.status.contains("正则无效"), "前置: {}", app.status);
+    let t0 = std::time::Instant::now();
+    app.heartbeat_tick(t0, Duration::from_secs(40));
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(41));
+    assert!(
+        app.status.contains("正则无效"),
+        "心跳不得抹掉常驻错误: {}",
+        app.status
+    );
+    assert!(app.status_error, "错误态标志仍在");
+    // 反证: 用户下一个动作重建底栏后, 心跳照常
+    app.clear_search();
+    app.heartbeat_tick(t0 + Duration::from_secs(2), Duration::from_secs(42));
+    assert!(
+        app.status.contains("00:00:42"),
+        "错误清掉后心跳恢复: {}",
+        app.status
+    );
+    std::fs::remove_file(&p).ok();
+}
+
+/// SC2 (原措辞与实现冲突, review 并账修正): 加载分支 (追平/重建在途)
+/// **跟随态挂心跳、非跟随不挂**。
+#[test]
+fn heartbeat_shows_in_loading_branch_only_while_following() {
+    let p = temp_log(b"a\nb\n");
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("hb-load")));
+    app.file = Arc::new(LogFile::open(&p).unwrap());
+    app.has_file = true;
+    app.path = p.clone();
+    // 在途 job 未 pickup 前恒在 (loading_parts 的判据), 与 worker 快慢无关
+    app.open_job = Some(OpenJob::launch(OpenKind::Rebuild, &p));
+    app.heartbeat_sec = 7;
+    app.follow = true;
+    app.refresh_status();
+    assert!(
+        app.status.contains("00:00:07"),
+        "追平/重建期跟随也挂心跳: {}",
+        app.status
+    );
+    app.follow = false;
+    app.refresh_status();
+    assert!(
+        !app.status.contains("00:00:07"),
+        "非跟随的加载分支不给心跳: {}",
+        app.status
+    );
+    std::fs::remove_file(&p).ok();
+}
+
+/// 合并工作区的跟随态 (m.follow) 同语义挂心跳 —— 单文件标签 `FOLLOW`
+/// 与合并标签「跟随」各自保留, 只追加同一段秒表。
+#[test]
+fn heartbeat_follows_merge_workspace_follow_flag() {
+    let (mut app, cur, a, b) = merge_fixture("hb-mrg");
+    open_single(&mut app, &cur);
+    apply_merge_sync(&mut app, vec![cur.clone(), a.clone(), b.clone()]);
+    assert_eq!(app.workspace, Workspace::Merge);
+    app.merge.as_mut().unwrap().follow = false;
+    app.heartbeat_sec = 0;
+    let t0 = std::time::Instant::now();
+    app.heartbeat_tick(t0, Duration::from_secs(30));
+    assert!(
+        !app.status.contains("00:00:30"),
+        "合并未跟随不给心跳: {}",
+        app.status
+    );
+    app.merge.as_mut().unwrap().follow = true;
+    app.heartbeat_tick(t0 + Duration::from_secs(1), Duration::from_secs(31));
+    assert!(
+        app.status.contains("跟随 00:00:31"),
+        "合并跟随挂心跳: {}",
+        app.status
+    );
+    std::fs::remove_file(&cur).ok();
+    std::fs::remove_file(&a).ok();
+    std::fs::remove_file(&b).ok();
+}
+
+// ─── SPEC-live-tail-liveness T2: 追新受阻 ───
+
+/// D3 核心锁: 连续失败 7 轮不报、第 8 轮明示, 文件恢复一轮即清。
+///
+/// 静默路径 (stat 失败) 与「没输出」在界面上同形, 本锁把它拆开。
+/// A/B (build 轮实测): 摘 `clear_tail_failures` 的成功清零, 末段断言精确红
+/// (` · 追新受阻` 赖在底栏不走)。
+#[test]
+fn tail_failures_surface_only_after_threshold_and_clear_on_success() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("tail-fail")));
+    let p = std::env::temp_dir().join(format!("danqing-tail-gone-{}.log", std::process::id()));
+    std::fs::remove_file(&p).ok(); // 不存在的路径 = stat 每轮都失败
+    app.has_file = true;
+    app.path = p.clone();
+    for i in 1..TAIL_FAIL_ALERT {
+        app.poll_growth();
+        assert!(
+            !app.status.contains("追新受阻"),
+            "第 {i} 轮不该报 (未达阈值): {}",
+            app.status
+        );
+    }
+    app.poll_growth();
+    assert!(
+        app.status.contains("追新受阻"),
+        "第 {TAIL_FAIL_ALERT} 轮须明示: {}",
+        app.status
+    );
+    // 文件回来 (内容与空快照不同也无妨 —— 成功一轮就够)
+    std::fs::write(&p, b"hello\n").unwrap();
+    open_single(&mut app, &p);
+    app.poll_growth(); // 可读且未变化 ⇒ 成功一轮
+    assert!(
+        !app.status.contains("追新受阻"),
+        "成功一轮即清: {}",
+        app.status
+    );
+    assert_eq!(app.tail_fail_streak, 0, "计数归零");
+    std::fs::remove_file(&p).ok();
+}
+
+// ─── SPEC-live-tail-liveness T3: 诊断打点 ───
+
+/// D4 断档纯函数: 首帧无参照不报; 常规帧不报; 1s 下界内不报;
+/// 超下界且不超 30s 上界才报; **上界之外不报** (睡眠/模态循环, review 并账)。
+#[test]
+fn stall_gap_only_flags_gaps_within_the_log_window() {
+    let t = Instant::now();
+    assert_eq!(stall_gap(None, t), None, "首帧无参照");
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(16)),
+        None,
+        "常规帧不报"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(999)),
+        None,
+        "阈值边界 (等于 1s 内) 不报"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_millis(1001)),
+        Some(Duration::from_millis(1001)),
+        "超阈值如实报出 gap"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_secs(30)),
+        Some(Duration::from_secs(30)),
+        "上界本身仍在窗口内"
+    );
+    assert_eq!(
+        stall_gap(Some(t), t + Duration::from_secs(31)),
+        None,
+        "超 30s 不记 (睡眠/休眠/OS 模态循环, 与可恢复卡顿不同源)"
+    );
+}
+
+/// D4 帧内归因: 超阈值的 tick 本体必须按**当时**阶段名记 —— 这正是原实现
+/// 「恒报 post_tick 指错层」(两路 review 同判) 的回归锚。
+#[test]
+fn slow_tick_is_attributed_to_the_phase_it_was_in() {
+    let d = Duration::from_millis(999);
+    assert_eq!(slow_tick_phase(d, phase::TAIL_APPEND), None, "阈值内不记");
+    assert_eq!(
+        slow_tick_phase(Duration::from_millis(1001), phase::TAIL_APPEND),
+        Some(phase::TAIL_APPEND),
+        "记的是当时的阶段 (tail_append), 不是收尾后的 post_tick"
+    );
+}
+
+/// D4 阶段标记 + OQ4 验收闸的测试惰性:
+/// - 轮询进入 stat 阶段即留痕 (帧内归属日志靠它指认);
+/// - `LOGLENS_DEBUG_STALL_MS` 在**测试构建**里恒不生效 —— 否则一旦环境里
+///   开着该变量, 所有 tick 测试会真睡几秒 (hermetic, 与 initial_entitlement 同理);
+/// - 强制卡顿定帧触发 (第 5 帧, 预热期之后), 走通用断档检测器同一条通道。
+#[test]
+fn tail_poll_marks_phase_and_debug_stall_is_inert_in_tests() {
+    let mut app = LogApp::new_empty_at(Some(temp_cfg_path("phase")));
+    assert_eq!(app.last_phase, phase::IDLE, "初值");
+    assert!(app.debug_stall_ms.is_none(), "测试构建不读强制卡顿开关");
+    // 不存在的路径: stat 阶段失败 —— 阶段标记已在进入时写下。
+    // 注: 这里验的是**标记写入**; 生产可观测性走 tick 帧内归属日志 (本函数不走
+    // tick), 二者的分工见 `heartbeat_tick` / `tick` 收尾处注释。
+    app.has_file = true;
+    app.path = std::env::temp_dir().join("danqing-phase-missing.log");
+    app.poll_growth();
+    assert_eq!(app.last_phase, phase::TAIL_STAT, "失败也留痕, 指向真阶段");
 }

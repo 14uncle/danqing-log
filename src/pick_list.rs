@@ -80,12 +80,20 @@ pub(crate) struct RowList {
     text_secondary: Color,
     hover_bg: Color,
     accent: Color,
+    /// accent 底前景墨色 (`Theme::on_accent`, icon-adoption): 暗色亮 accent
+    /// 下白字不过 AA 时自动退页面底色, 与 format_btn 同源。
+    accent_ink: Color,
+    /// 按下行底色（hover_bg 向 text_primary 压 18%）与高亮行按下填充。
+    pressed_bg: Color,
+    accent_pressed: Color,
     /// hover 行 (纯视觉; 点击判定不读它)。
     hover: Cell<Option<usize>>,
     /// 按下锚点**载荷** (可点行才记): 抬起时命中行载荷**全等**才触发 ——
     /// 按下拖出再抬不触发; **按下与抬起之间 sync 换数据也不误触发**
     /// (评审 R4: 存行号会让 live-tail 轮转窗口的点击送错列 —— 载荷即行身份)。
     pressed: RefCell<Option<String>>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: Cell<Rect>,
 }
 
 impl RowList {
@@ -114,8 +122,12 @@ impl RowList {
             text_secondary: Color::rgb(0.4, 0.4, 0.42),
             hover_bg: Color::rgb(0.9, 0.9, 0.9),
             accent: Color::rgb(0.18, 0.35, 0.60),
+            accent_ink: Color::WHITE,
+            pressed_bg: Color::rgba(0.12, 0.12, 0.12, 0.18),
+            accent_pressed: Color::rgb(0.18, 0.35, 0.60).lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             hover: Cell::new(None),
             pressed: RefCell::new(None),
+            area: Cell::new(Rect::default()),
         }
     }
 
@@ -200,6 +212,9 @@ impl Widget for RowList {
         self.text_secondary = t.text_secondary();
         self.hover_bg = t.surface_variant();
         self.accent = t.accent();
+        self.accent_ink = t.on_accent();
+        self.pressed_bg = crate::ui_kit::pressed_over(self.hover_bg, &t);
+        self.accent_pressed = crate::ui_kit::pressed_over(self.accent, &t);
         self.checkbox_colors = CheckboxColors::from_theme(&t);
         self.checkbox_on_accent = CheckboxColors::on_accent(t.accent());
     }
@@ -210,20 +225,34 @@ impl Widget for RowList {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         let line_h = texts.line_height(f32::from(crate::view::FONT_SIZE));
         let base_off = (ROW_H - line_h) / 2.0 + texts.ascent(f32::from(crate::view::FONT_SIZE));
+        let pressed_payload = self.pressed.borrow().clone();
         for (i, (label, payload)) in self.rows.iter().enumerate() {
             let r = self.row_rect(area, i);
             let is_hi = self.highlight.as_deref() == Some(payload.as_str());
-            if is_hi {
+            let is_pressed = pressed_payload.as_deref() == Some(payload.as_str());
+            if is_pressed {
+                rects.push_rect(
+                    r,
+                    if is_hi {
+                        self.accent_pressed
+                    } else {
+                        self.pressed_bg
+                    },
+                    4.0,
+                );
+            } else if is_hi {
                 rects.push_rect(r, self.accent, 4.0);
             } else if self.hover.get() == Some(i) {
                 rects.push_rect(r, self.hover_bg, 4.0);
             }
             // 可点行一律 accent 文字 (评审 Optional: 与 format_btn 同级的可点暗示,
-            // 免得纯文本行被读成只读列表); 高亮行反白在 accent 底上 (主题无
-            // on-accent token, 白字即两主题下的既定呈现)。
-            let color = if is_hi { Color::WHITE } else { self.accent };
+            // 免得纯文本行被读成只读列表); 高亮行前景 = accent 底墨色 token
+            // (`on_accent`, icon-adoption 起): 白过 AA 用白, 暗色亮 accent 退
+            // 页面底色 —— 与 format_btn 同源, 不再硬编码白字。
+            let color = if is_hi { self.accent_ink } else { self.accent };
             // 行首色块 (with_swatch 装了才画): 10×10 圆角小块, 画块才右移文案
             // (x 偏移与色块同源 —— 两处各写一个 8.0 会漂)。
             let mut text_x = r.origin.x + ROW_PAD_X;
@@ -279,11 +308,20 @@ impl Widget for RowList {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         match event {
             Event::CursorMoved(p) => {
                 // hover 留痕仅可点行 (尾行不留痕)
-                self.hover
-                    .set(self.row_at(area, *p).filter(|&i| self.row_clickable(i)));
+                let hit = self.row_at(area, *p).filter(|&i| self.row_clickable(i));
+                self.hover.set(hit);
+                // 按下后拖出锚定行 = 取消按压（pressed 视觉与锚点一起复位）。
+                let anchor = self.pressed.borrow().clone();
+                if let Some(anchor) = anchor {
+                    let still_on_anchor = hit.is_some_and(|i| self.rows[i].1 == anchor);
+                    if !still_on_anchor {
+                        *self.pressed.borrow_mut() = None;
+                    }
+                }
                 EventResult::Ignored
             }
             Event::CursorLeft => {
@@ -331,6 +369,18 @@ impl Widget for RowList {
             }
             _ => EventResult::Ignored,
         }
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hover.get().is_some() || self.pressed.borrow().is_some() {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        crate::ui_kit::hit_rect(self.area.get())
     }
 }
 
@@ -939,6 +989,71 @@ mod tests {
         std::fs::remove_file(&cfg).ok();
     }
 
+    /// icon-adoption 接线锁: 高亮行前景 = accent 底墨色 (`Theme::on_accent`),
+    /// 不再是硬编码白字 —— 暗色主题下拉一遍须无纯白 (A/B: paint 改回
+    /// `Color::WHITE` 即精确红), 且有文字色 = 暗色 on_accent。
+    #[test]
+    fn highlighted_row_ink_follows_theme_on_accent() {
+        let cfg = temp_cfg("accent-ink");
+        let theme = crate::config::AppTheme::Dark;
+        let ink = theme.theme().on_accent();
+        assert_ne!(
+            (ink.r, ink.g, ink.b),
+            (1.0, 1.0, 1.0),
+            "前提: 暗色亮 accent 下白不过 AA, on_accent 应为页面底色墨水"
+        );
+        let mut app = app_with(&["a", "b"]);
+        app.theme = theme;
+        let mut list = RowList::new(
+            16,
+            |app: &LogApp| {
+                app.schema
+                    .as_deref()
+                    .map(|s| {
+                        s.columns
+                            .iter()
+                            .map(|c| (c.name.clone(), c.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            |_app: &LogApp| Some("a".to_string()), // a 行高亮
+            |payload: &str| Msg::ToggleColumn(payload.to_string()),
+            |n| format!("… 还有 {n}"),
+        );
+        list.sync(&app);
+        let mut texts = TextBatch::new();
+        let _ = list.layout(Constraints::loose(Size::new(300.0, 10_000.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        list.paint(
+            Rect::from_xywh(0.0, 0.0, 300.0, 200.0),
+            &mut rects,
+            &mut texts,
+        );
+        let ink_lin = [
+            danqing::srgb_to_linear(ink.r),
+            danqing::srgb_to_linear(ink.g),
+            danqing::srgb_to_linear(ink.b),
+        ];
+        assert!(
+            texts.instance_colors().iter().any(|c| {
+                (c.r - ink_lin[0]).abs() < 1e-3
+                    && (c.g - ink_lin[1]).abs() < 1e-3
+                    && (c.b - ink_lin[2]).abs() < 1e-3
+            }),
+            "高亮行文字应为 on_accent 墨色"
+        );
+        let whites = texts
+            .instance_colors()
+            .iter()
+            .filter(|c| {
+                (c.r - 1.0).abs() < 1e-3 && (c.g - 1.0).abs() < 1e-3 && (c.b - 1.0).abs() < 1e-3
+            })
+            .count();
+        assert_eq!(whites, 0, "暗色列表里不应再有纯白文字");
+        std::fs::remove_file(&cfg).ok();
+    }
+
     /// 暗色主题锁 (评审补锁): 探针与画法都经 `app.theme` 取 token —— 暗色
     /// AppTheme 下盒色套换暗色 (accent/border 都是另一支), 防 09-13 式 token
     /// 再校准时暗色路径静默劣化无人拦 (此前全模块探针只跑浅色)。
@@ -966,6 +1081,162 @@ mod tests {
         assert!(
             count_color(&rects, dark_border) > 0,
             "暗色未选盒 = 暗色 border 边框"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    // ---- loglens-adoption T4: RowList pressed 视觉 + Pointer ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        use danqing::srgb_to_linear;
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    #[test]
+    fn pressed_row_paints_pressed_bg_and_hover_gives_pointer() {
+        let cfg = temp_cfg("t4-pressed");
+        let app = app_with(&["a", "b"]);
+        let mut list = test_list();
+        list.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 300.0, 200.0);
+        let mut msgs = MsgQueue::new();
+        let p = Point::new(20.0, ROW_H + 4.0);
+
+        list.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(list.hover.get(), Some(1));
+        assert_eq!(list.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        list.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(list.hover_bg)),
+            "hover 行应画 hover_bg"
+        );
+        assert!(
+            list.hit_area().is_some_and(|hit| hit.contains(p)),
+            "渲染后 hit_area 应覆盖 RowList 区域 (框架手型探测前提)"
+        );
+
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "按下当帧不发消息");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        list.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(list.pressed_bg)),
+            "按下行应画 pressed_bg"
+        );
+        assert!(
+            !rects.instance_colors().contains(&lin(list.hover_bg)),
+            "pressed 行不叠 hover_bg"
+        );
+
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::ToggleColumn(n)) if n == "b"
+            )),
+            "release-inside 发 on_pick 载荷"
+        );
+        // 按下后拖到另一行: pressed 视觉与锚点一起清空，抬起不触发
+        msgs.clear();
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        list.event(&Event::CursorMoved(Point::new(20.0, 4.0)), area, &mut msgs);
+        assert!(list.pressed.borrow().is_none(), "拖出锚定行应清 pressed");
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: Point::new(20.0, 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "拖出后抬起不得触发 on_pick");
+        list.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(list.hover.get(), None);
+        assert_eq!(list.cursor_icon(), None);
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    #[test]
+    fn pressed_highlighted_row_uses_accent_pressed_fill() {
+        let cfg = temp_cfg("t4-hi");
+        let mut app = app_with(&["sel", "other"]);
+        app.columns = danqing_log::columns::ColumnConfig::from_schema(&[
+            "sel".to_string(),
+            "other".to_string(),
+        ]);
+        let mut list = RowList::new(
+            16,
+            |app: &LogApp| {
+                app.schema
+                    .as_deref()
+                    .map(|s| {
+                        s.columns
+                            .iter()
+                            .map(|c| (c.name.clone(), c.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            |app: &LogApp| app.columns.order.first().cloned(),
+            |payload: &str| Msg::ToggleColumn(payload.to_string()),
+            |n| format!("… 还有 {n}"),
+        );
+        list.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 300.0, 200.0);
+        let mut msgs = MsgQueue::new();
+        let p = Point::new(20.0, 4.0); // 「sel」高亮行
+        list.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        list.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(list.accent_pressed)),
+            "高亮行 pressed 应画 accent 压一档填充"
+        );
+        assert!(
+            !rects.instance_colors().contains(&lin(list.accent)),
+            "高亮行 pressed 不再画常态 accent 填充"
         );
         std::fs::remove_file(&cfg).ok();
     }

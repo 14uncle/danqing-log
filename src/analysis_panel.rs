@@ -17,17 +17,24 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use danqing::widget::{EventResult, MsgQueue, Node, Widget};
-use danqing::{Color, Constraints, Event, Point, Rect, RectBatch, Size, TextBatch, Theme};
+use danqing::widget::{EmptyState, EventResult, IconKind, MsgQueue, Node, Widget};
+use danqing::{
+    Color, Constraints, Event, LightTheme, Point, Rect, RectBatch, Size, TextBatch, Theme,
+};
 
 use crate::histogram::{HIST_WIDTH, LABEL_SIZE, PAD_X, PAD_Y, ROW_H, bar_fraction};
 use crate::{LogApp, Msg};
 use danqing_log::analysis::{Analysis, AnalysisResult};
 
-/// 结果视图顶部两行 (「← 换字段」/「↻ 重跑」) 的行号 —— 命中测试与 paint
-/// 共用, 同规则同常量。
+/// 结果视图顶部两行（「换字段」/「重跑」）的行号 —— 命中测试与 paint 共用。
 const ROW_BACK: usize = 0;
 const ROW_RERUN: usize = 1;
+/// 结果态动作行图标边长与图文间距。
+const ACTION_ICON_SIZE: f32 = 12.0;
+const ACTION_ICON_GAP: f32 = 4.0;
+/// 动作行标签（图标代替旧 `←` / `↻` 字符）。
+const ACTION_BACK_LABEL: &str = "换个字段";
+const ACTION_RERUN_LABEL: &str = "重跑";
 
 /// 选择器态字段行上限 (评审 R6): 无上限时 30-50 列的宽 schema 把直方图挤到
 /// 零高、底部字段不可达。超上限的列不进面板 (仍可走字段过滤语法查询) ——
@@ -46,6 +53,22 @@ const ENUM_VALUE_CHARS: usize = 32;
 /// (layout 定高 / paint / 命中测试共用, 账目与画笔同源)。
 fn rows_fit(h: f32) -> usize {
     (((h - 2.0 * PAD_Y) / ROW_H).floor() as usize).max(1)
+}
+
+/// N4 结果空判据 (SPEC-ui-empty-state A4): 数值 count==0 / 枚举 top 空且无其他桶
+/// = 该字段没有可统计的值 (全空值/全跳过)。与结果行绘制共用同一真源。
+fn analysis_result_is_empty(a: &Analysis) -> bool {
+    match &a.result {
+        AnalysisResult::Numeric(s) => s.count == 0,
+        AnalysisResult::Enum(s) => s.top.is_empty() && s.others == 0,
+    }
+}
+
+/// N4 空态件: 无图标 (Q3 宁缺不硬凑 —— 无贴切候选)。
+fn empty_analysis_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "无数据可分析")
+        .description("该字段无可统计的值")
+        .bind_theme(|app: &LogApp| app.theme.theme())
 }
 
 /// 侧栏「字段分析」区。
@@ -70,11 +93,25 @@ pub(crate) struct AnalysisPanel {
     /// 按下锚点行 (可点行才记): 抬起时与命中行比对, 同才触发。
     /// 与 hover 分家 —— 按下拖出再抬起不该触发, 也不该残留高亮。
     pressed: Cell<Option<usize>>,
+    /// 按下时的模式 (false = 选择器态, true = 结果态): 按下期间后台结果交付
+    /// 会切换行义, 抬起须校验模式一致, 防同行号被解释成另一动作。
+    pressed_result: Cell<bool>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: Cell<Rect>,
     // 主题色 sync 期解析缓存, paint 零查表 (与 histogram 同款)。
     bg: Color,
     text_primary: Color,
     text_secondary: Color,
     accent: Color,
+    /// accent 底前景墨色 (`Theme::on_accent`, icon-adoption)。
+    accent_ink: Color,
+    /// 动作行 hover / pressed 派生底色（sync 期从主题 token 派生）。
+    hover_bg: Color,
+    pressed_bg: Color,
+    /// 选择器高亮行 pressed 填充（accent 向 text_primary 压 18%）。
+    accent_pressed: Color,
+    /// N4 结果空态 (SPEC-ui-empty-state A4): 空值字段/枚举全跳过时替 NaN 堆。
+    empty: EmptyState,
 }
 
 impl AnalysisPanel {
@@ -89,10 +126,17 @@ impl AnalysisPanel {
             running: false,
             hover: Cell::new(None),
             pressed: Cell::new(None),
+            pressed_result: Cell::new(false),
+            area: Cell::new(Rect::default()),
             bg: Color::rgb(1.0, 1.0, 1.0),
             text_primary: Color::rgb(0.12, 0.12, 0.12),
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             accent: Color::rgb(0.18, 0.35, 0.60),
+            accent_ink: Color::WHITE,
+            hover_bg: Color::rgba(0.12, 0.12, 0.12, 0.10),
+            pressed_bg: Color::rgba(0.12, 0.12, 0.12, 0.18),
+            accent_pressed: Color::rgb(0.18, 0.35, 0.60).lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
+            empty: empty_analysis_state(),
         }
     }
 
@@ -109,12 +153,20 @@ impl AnalysisPanel {
     /// 结果态的**逻辑**行数 (标题/换字段/重跑/作用域 + 内容行)。
     fn result_logical_rows(&self) -> usize {
         let Some(a) = &self.result else { return 0 };
-        let content = match &a.result {
-            // count/min/max/mean/p50/p95/p99 + 采样标注行 (评审 R1: 漏算它会让
-            // 面板自然高度少一行, 「分位数为采样估计」被窗口底边裁掉 —— 而这条
-            // 恰在旗舰实测路径 (超 reservoir 上限) 上必现)。
-            AnalysisResult::Numeric(s) => 7 + usize::from(s.sampled),
-            AnalysisResult::Enum(e) => e.top.len() + usize::from(e.others > 0 || e.capped),
+        let content = if analysis_result_is_empty(a) {
+            // 空态块自占行 (N4, 账画同源): 结果全空时画的是 EmptyState 而非
+            // 统计行 —— 不给它留高, 内容区≈0, 「无数据可分析」贴到窗口底缘、
+            // 说明被裁 (2026-12-15 实机缺陷: 枚举全空时 content=0)。5 行 =
+            // 空态自然高 ≈48 (标题+说明) + 呼吸。
+            5
+        } else {
+            match &a.result {
+                // count/min/max/mean/p50/p95/p99 + 采样标注行 (评审 R1: 漏算它会让
+                // 面板自然高度少一行, 「分位数为采样估计」被窗口底边裁掉 —— 而这条
+                // 恰在旗舰实测路径 (超 reservoir 上限) 上必现)。
+                AnalysisResult::Numeric(s) => 7 + usize::from(s.sampled),
+                AnalysisResult::Enum(e) => e.top.len() + usize::from(e.others > 0 || e.capped),
+            }
         };
         4 + content
     }
@@ -216,6 +268,13 @@ impl Widget for AnalysisPanel {
         self.text_primary = t.text_primary();
         self.text_secondary = t.text_secondary();
         self.accent = t.accent();
+        self.accent_ink = t.on_accent();
+        self.hover_bg = crate::ui_kit::hover_bg(&t);
+        self.pressed_bg = crate::ui_kit::pressed_bg(&t);
+        self.accent_pressed = crate::ui_kit::pressed_over(self.accent, &t);
+        let prev_visible = self.visible;
+        let prev_result_some = self.result.is_some();
+        let prev_columns_src = self.columns_src;
         self.visible = app.histogram_visible;
         self.has_schema = app.has_file && app.schema.is_some();
         // 列名缓存: schema 指针变了才重建
@@ -228,11 +287,25 @@ impl Widget for AnalysisPanel {
         }
         self.result = app.analysis_result.clone();
         self.running = app.analysis_running;
-        // 过滤串变了且没重跑 = 旧结果 (D8: 留着但标注, 不静默作废)
         self.stale = self.result.is_some() && app.analysis_filter_src != app.filter_applied;
+        // 可见性 / picker↔result 模式 / 列集变化: 旧 hover 行号与按下锚点失效,
+        // 必须复位 —— 否则结果交付后同行号会被解释成另一动作 (如 Back)。
+        if !self.visible
+            || self.visible != prev_visible
+            || self.result.is_some() != prev_result_some
+            || self.columns_src != prev_columns_src
+        {
+            self.hover.set(None);
+            self.pressed.set(None);
+        }
+        // N4 空态件每帧同步 (bind_theme 颜色流)
+        self.empty.sync(state);
     }
 
-    fn layout(&mut self, constraints: Constraints, _texts: &mut TextBatch) -> Size {
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        // N4 空态件布局缓存 (内容自然尺寸; 居中在 paint 传入内容区完成)
+        self.empty
+            .layout(Constraints::loose(constraints.max()), texts);
         let max = constraints.max();
         // 宽度**拿来即用** (截到 HIST_WIDTH): 折叠判定 (Ctrl+L / 窄窗) 归侧栏
         // 容器 (见 `sidebar.rs` 模块头)。本组件只决定「有没有内容可显示」:
@@ -246,6 +319,7 @@ impl Widget for AnalysisPanel {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         if area.size.width < 1.0 || area.size.height < 1.0 {
             return;
         }
@@ -289,7 +363,13 @@ impl Widget for AnalysisPanel {
                     let row = i + 1;
                     let r = self.row_rect(area, row);
                     let hovered = self.hover.get() == Some(row);
-                    if hovered {
+                    let pressed = self.pressed.get() == Some(row);
+                    if pressed || hovered {
+                        let fill = if pressed {
+                            self.accent_pressed
+                        } else {
+                            self.accent
+                        };
                         rects.push_rect(
                             Rect::from_xywh(
                                 r.origin.x + 2.0,
@@ -297,12 +377,12 @@ impl Widget for AnalysisPanel {
                                 area.size.width - 4.0,
                                 ROW_H - 4.0,
                             ),
-                            self.accent,
+                            fill,
                             3.0,
                         );
                     }
-                    let color = if hovered {
-                        Color::WHITE
+                    let color = if pressed || hovered {
+                        self.accent_ink
                     } else {
                         self.text_primary
                     };
@@ -328,18 +408,47 @@ impl Widget for AnalysisPanel {
                 }
             }
             Some(a) => {
-                // 顶部两行: 换字段 / 重跑
-                for (row, label) in [(ROW_BACK, "← 换个字段"), (ROW_RERUN, "↻ 重跑")] {
-                    let r = self.row_rect(area, row + 1);
-                    let hovered = self.hover.get() == Some(row + 1);
-                    let color = if hovered {
+                // 顶部两行: 换字段 / 重跑（图标 + 图文，hover/pressed 状态底）
+                for (row, kind, label) in [
+                    (ROW_BACK + 1, IconKind::ArrowLeft, ACTION_BACK_LABEL),
+                    (ROW_RERUN + 1, IconKind::Retry, ACTION_RERUN_LABEL),
+                ] {
+                    let r = self.row_rect(area, row);
+                    let hovered = self.hover.get() == Some(row);
+                    let pressed = self.pressed.get() == Some(row);
+                    if pressed || hovered {
+                        let bg = if pressed {
+                            self.pressed_bg
+                        } else {
+                            self.hover_bg
+                        };
+                        rects.push_rect(
+                            Rect::from_xywh(
+                                r.origin.x + 2.0,
+                                r.origin.y + 2.0,
+                                area.size.width - 4.0,
+                                ROW_H - 4.0,
+                            ),
+                            bg,
+                            3.0,
+                        );
+                    }
+                    let color = if pressed || hovered {
                         self.accent
                     } else {
                         self.text_secondary
                     };
+                    let icon_y = r.origin.y + (ROW_H - ACTION_ICON_SIZE) / 2.0;
+                    crate::ui_kit::paint_icon(
+                        rects,
+                        texts,
+                        kind,
+                        Rect::from_xywh(x, icon_y, ACTION_ICON_SIZE, ACTION_ICON_SIZE),
+                        color,
+                    );
                     texts.push_text(
                         label,
-                        x,
+                        x + ACTION_ICON_SIZE + ACTION_ICON_GAP,
                         vcenter_base(texts, r.origin.y, ROW_H),
                         LABEL_SIZE,
                         color,
@@ -364,103 +473,130 @@ impl Widget for AnalysisPanel {
                 );
 
                 let content_start = 4;
-                match &a.result {
-                    AnalysisResult::Numeric(s) => {
-                        let rows = [
-                            ("count", fmt_num(s.count as f64)),
-                            ("min", fmt_num(s.min)),
-                            ("max", fmt_num(s.max)),
-                            ("mean", fmt_num(s.mean)),
-                            ("p50", fmt_num(s.p50)),
-                            ("p95", fmt_num(s.p95)),
-                            ("p99", fmt_num(s.p99)),
-                        ];
-                        for (i, (label, val)) in rows.iter().enumerate() {
-                            let r = self.row_rect(area, content_start + i);
-                            let base = vcenter_base(texts, r.origin.y, ROW_H);
-                            texts.push_text(label, x, base, LABEL_SIZE, self.text_secondary);
-                            let vw = texts.measure(val, LABEL_SIZE);
-                            texts.push_text(val, right - vw, base, LABEL_SIZE, self.text_primary);
+                if analysis_result_is_empty(a) {
+                    // N4 结果空 (SPEC-ui-empty-state A4): 全空值/全跳过的字段没有
+                    // 可统计的值, NaN 堆不出信息 —— 换空态件 (作用域行保留, 它仍
+                    // 有信息)。
+                    let top = self.row_rect(area, content_start).origin.y;
+                    let content = Rect::from_xywh(
+                        area.origin.x,
+                        top,
+                        area.size.width,
+                        (area.origin.y + area.size.height - top).max(0.0),
+                    );
+                    self.empty.paint(content, rects, texts);
+                } else {
+                    match &a.result {
+                        AnalysisResult::Numeric(s) => {
+                            let rows = [
+                                ("count", fmt_num(s.count as f64)),
+                                ("min", fmt_num(s.min)),
+                                ("max", fmt_num(s.max)),
+                                ("mean", fmt_num(s.mean)),
+                                ("p50", fmt_num(s.p50)),
+                                ("p95", fmt_num(s.p95)),
+                                ("p99", fmt_num(s.p99)),
+                            ];
+                            for (i, (label, val)) in rows.iter().enumerate() {
+                                let r = self.row_rect(area, content_start + i);
+                                let base = vcenter_base(texts, r.origin.y, ROW_H);
+                                texts.push_text(label, x, base, LABEL_SIZE, self.text_secondary);
+                                let vw = texts.measure(val, LABEL_SIZE);
+                                texts.push_text(
+                                    val,
+                                    right - vw,
+                                    base,
+                                    LABEL_SIZE,
+                                    self.text_primary,
+                                );
+                            }
+                            if s.sampled {
+                                let r = self.row_rect(area, content_start + rows.len());
+                                let note = fit(texts, "分位数为采样估计", avail_w);
+                                texts.push_text(
+                                    note.as_ref(),
+                                    x,
+                                    vcenter_base(texts, r.origin.y, ROW_H),
+                                    LABEL_SIZE,
+                                    self.text_secondary,
+                                );
+                            }
                         }
-                        if s.sampled {
-                            let r = self.row_rect(area, content_start + rows.len());
-                            let note = fit(texts, "分位数为采样估计", avail_w);
-                            texts.push_text(
-                                note.as_ref(),
-                                x,
-                                vcenter_base(texts, r.origin.y, ROW_H),
-                                LABEL_SIZE,
-                                self.text_secondary,
-                            );
-                        }
-                    }
-                    AnalysisResult::Enum(e) => {
-                        let max = e.top.first().map_or(0, |(_, c)| *c);
-                        // 展示条数 = 高度预算内能装的条数 (enum_plan 单点账目);
-                        // 装不下的折叠成「… 还有 K 条」, 「其他」行优先保住。
-                        let (shown, folded) = self.enum_plan(e, area.size.height);
-                        for (i, (val, count)) in e.top.iter().take(shown).enumerate() {
-                            let r = self.row_rect(area, content_start + i);
-                            // 枚举行文本在「计数条之上」的区间里居中 —— 条占
-                            // 底部 [ROW_H-10, ROW_H-4], 文本区 = ROW_H-10。
-                            let base = vcenter_base(texts, r.origin.y, ROW_H - 10.0);
-                            let frac = bar_fraction(*count, max);
-                            let bw = (avail_w * frac).max(2.0);
-                            rects.push_rect(
-                                Rect::from_xywh(x, r.origin.y + ROW_H - 10.0, bw, 6.0),
-                                self.accent,
-                                2.0,
-                            );
-                            let cs = count.to_string();
-                            let cw = texts.measure(&cs, LABEL_SIZE);
-                            // 取值先按 spec 惯例截 32 字符, 再按剩余宽度截
-                            // (计数右对齐, 给它留出位置)。
-                            let val_cap: Cow<'_, str> = if val.chars().count() > ENUM_VALUE_CHARS {
-                                Cow::Owned(format!(
-                                    "{}…",
-                                    val.chars().take(ENUM_VALUE_CHARS).collect::<String>()
-                                ))
-                            } else {
-                                Cow::Borrowed(val.as_str())
-                            };
-                            let val_fit = fit(texts, &val_cap, (avail_w - cw - 8.0).max(1.0));
-                            texts.push_text(
-                                val_fit.as_ref(),
-                                x,
-                                base,
-                                LABEL_SIZE,
-                                self.text_primary,
-                            );
-                            texts.push_text(&cs, right - cw, base, LABEL_SIZE, self.text_secondary);
-                        }
-                        let mut tail_row = content_start + shown;
-                        if folded {
-                            let r = self.row_rect(area, tail_row);
-                            let more = format!("… 还有 {} 条取值", e.top.len() - shown);
-                            texts.push_text(
-                                &more,
-                                x,
-                                vcenter_base(texts, r.origin.y, ROW_H),
-                                LABEL_SIZE,
-                                self.text_secondary,
-                            );
-                            tail_row += 1;
-                        }
-                        if e.others > 0 || e.capped {
-                            let r = self.row_rect(area, tail_row);
-                            let label = if e.capped {
-                                format!("其他（{} 行, 取值过多已合并）", e.others)
-                            } else {
-                                format!("其他（{} 行）", e.others)
-                            };
-                            let label_fit = fit(texts, &label, avail_w);
-                            texts.push_text(
-                                label_fit.as_ref(),
-                                x,
-                                vcenter_base(texts, r.origin.y, ROW_H),
-                                LABEL_SIZE,
-                                self.text_secondary,
-                            );
+                        AnalysisResult::Enum(e) => {
+                            let max = e.top.first().map_or(0, |(_, c)| *c);
+                            // 展示条数 = 高度预算内能装的条数 (enum_plan 单点账目);
+                            // 装不下的折叠成「… 还有 K 条」, 「其他」行优先保住。
+                            let (shown, folded) = self.enum_plan(e, area.size.height);
+                            for (i, (val, count)) in e.top.iter().take(shown).enumerate() {
+                                let r = self.row_rect(area, content_start + i);
+                                // 枚举行文本在「计数条之上」的区间里居中 —— 条占
+                                // 底部 [ROW_H-10, ROW_H-4], 文本区 = ROW_H-10。
+                                let base = vcenter_base(texts, r.origin.y, ROW_H - 10.0);
+                                let frac = bar_fraction(*count, max);
+                                let bw = (avail_w * frac).max(2.0);
+                                rects.push_rect(
+                                    Rect::from_xywh(x, r.origin.y + ROW_H - 10.0, bw, 6.0),
+                                    self.accent,
+                                    2.0,
+                                );
+                                let cs = count.to_string();
+                                let cw = texts.measure(&cs, LABEL_SIZE);
+                                // 取值先按 spec 惯例截 32 字符, 再按剩余宽度截
+                                // (计数右对齐, 给它留出位置)。
+                                let val_cap: Cow<'_, str> =
+                                    if val.chars().count() > ENUM_VALUE_CHARS {
+                                        Cow::Owned(format!(
+                                            "{}…",
+                                            val.chars().take(ENUM_VALUE_CHARS).collect::<String>()
+                                        ))
+                                    } else {
+                                        Cow::Borrowed(val.as_str())
+                                    };
+                                let val_fit = fit(texts, &val_cap, (avail_w - cw - 8.0).max(1.0));
+                                texts.push_text(
+                                    val_fit.as_ref(),
+                                    x,
+                                    base,
+                                    LABEL_SIZE,
+                                    self.text_primary,
+                                );
+                                texts.push_text(
+                                    &cs,
+                                    right - cw,
+                                    base,
+                                    LABEL_SIZE,
+                                    self.text_secondary,
+                                );
+                            }
+                            let mut tail_row = content_start + shown;
+                            if folded {
+                                let r = self.row_rect(area, tail_row);
+                                let more = format!("… 还有 {} 条取值", e.top.len() - shown);
+                                texts.push_text(
+                                    &more,
+                                    x,
+                                    vcenter_base(texts, r.origin.y, ROW_H),
+                                    LABEL_SIZE,
+                                    self.text_secondary,
+                                );
+                                tail_row += 1;
+                            }
+                            if e.others > 0 || e.capped {
+                                let r = self.row_rect(area, tail_row);
+                                let label = if e.capped {
+                                    format!("其他（{} 行, 取值过多已合并）", e.others)
+                                } else {
+                                    format!("其他（{} 行）", e.others)
+                                };
+                                let label_fit = fit(texts, &label, avail_w);
+                                texts.push_text(
+                                    label_fit.as_ref(),
+                                    x,
+                                    vcenter_base(texts, r.origin.y, ROW_H),
+                                    LABEL_SIZE,
+                                    self.text_secondary,
+                                );
+                            }
                         }
                     }
                 }
@@ -476,19 +612,26 @@ impl Widget for AnalysisPanel {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         // hover: 只在**可点**行上留痕, 光标驱动 (直方图同款) —— 评审 R2:
         // 原先只在按下瞬间置位, 字段行没有悬停反馈 (「可点行无 hover = 用户
         // 不知道能点」), 且按下拖出再抬起会残留高亮。
         match event {
             Event::CursorMoved(p) => {
-                self.hover.set(
-                    self.row_at(area, *p)
-                        .filter(|&r| self.row_clickable(area, r)),
-                );
+                let hit = self
+                    .row_at(area, *p)
+                    .filter(|&r| self.row_clickable(area, r));
+                self.hover.set(hit);
+                if let Some(pr) = self.pressed.get()
+                    && hit != Some(pr)
+                {
+                    self.pressed.set(None);
+                }
                 return EventResult::Ignored;
             }
             Event::CursorLeft => {
                 self.hover.set(None);
+                self.pressed.set(None);
                 return EventResult::Ignored;
             }
             _ => {}
@@ -510,18 +653,22 @@ impl Widget for AnalysisPanel {
             // 锚点只记可点行; 点在有东西的地方一律吞掉, 不穿透到底层列表。
             self.pressed
                 .set(row.filter(|&r| self.row_clickable(area, r)));
+            if self.pressed.get().is_some() {
+                self.pressed_result.set(self.result.is_some());
+            }
             return if row.is_some() {
                 EventResult::Consumed
             } else {
                 EventResult::Ignored
             };
         }
-        // 抬起: 与按下锚点同一条可点行才触发 (按下拖出再抬起 = 取消)。
+        // 抬起: 与按下锚点同一条可点行、同一模式才触发 (按下拖出再抬起 = 取消;
+        // 按下期间 picker↔result 切换 = 行义已变, 取消)。
         let anchor = self.pressed.take();
         let Some(row) = row else {
             return EventResult::Ignored;
         };
-        if anchor != Some(row) {
+        if anchor != Some(row) || self.result.is_some() != self.pressed_result.get() {
             return EventResult::Consumed;
         }
         if self.result.is_some() {
@@ -552,6 +699,20 @@ impl Widget for AnalysisPanel {
     }
     fn children_mut(&mut self) -> &mut [Node] {
         &mut []
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hover.get().is_some() || self.pressed.get().is_some() {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        let area = self.area.get();
+        (self.visible && self.has_schema && area.size.width >= 1.0 && area.size.height >= 1.0)
+            .then_some(area)
     }
 }
 
@@ -720,6 +881,58 @@ mod tests {
         app.filter_applied = String::new();
         panel.sync(&app);
         assert!(panel.stale, "过滤变更后旧结果必须标注 (D8)");
+    }
+
+    /// N4 空态落位回归锁 (2026-12-15 实机缺陷): 结果全空时画 EmptyState ——
+    /// **行账目必须与画笔同源**给它留高, 否则内容区≈0, 「无数据可分析」贴到
+    /// 窗口底缘、说明被裁 (实机: user 字段枚举全空 → content=0 → 面板只分 4 行)。
+    /// A/B: 摘账目留行即红。
+    #[test]
+    fn empty_result_reserves_room_for_empty_state() {
+        let mut app = LogApp::new_empty_at(Some(temp_cfg("n4-empty")));
+        app.has_file = true;
+        app.schema = Some(Arc::new(danqing_log::jsonl::Schema {
+            columns: vec![danqing_log::jsonl::Column {
+                name: "d".into(),
+                width_chars: 1,
+            }],
+        }));
+        // 枚举全空 (实机 user 字段形态: top 空 + others 0)
+        app.analysis_result = Some(Analysis {
+            field: "d".into(),
+            scope_rows: 100,
+            skipped: 100,
+            result: AnalysisResult::Enum(danqing_log::analysis::EnumStats {
+                top: vec![],
+                others: 0,
+                capped: false,
+                total: 0,
+            }),
+        });
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        // 账目腿: 空态块自占行 (4 头行 + ≥5 空态行)
+        assert!(
+            panel.result_logical_rows() >= 9,
+            "空态须自占 ≥5 行账目, 实得 {} (账画不同源 = 空态贴底)",
+            panel.result_logical_rows()
+        );
+        // 画笔腿: 真画一遍, 全部字形须在面板内 (贴底缺陷 = 标题/说明越出底缘)
+        let mut texts = TextBatch::new();
+        let size = panel.layout(Constraints::loose(Size::new(112.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        let n = texts.glyph_clips().count();
+        assert!(n >= 10, "空态标题/说明须真画出 (实得 {n} 字形)");
+        for (pos, _, _) in texts.glyph_clips() {
+            assert!(
+                pos[1] < size.height + 1.0,
+                "空态字形 y={} 越出面板底缘 {} (贴底缺陷)",
+                pos[1],
+                size.height
+            );
+        }
     }
 
     /// 行账目守卫 (评审 R1): result_rows 必须等于 paint 实际画出的行数 ——
@@ -1054,5 +1267,330 @@ mod tests {
             vec!["a".to_string(), "b".to_string()],
             "字段列表 = schema 首见序全列, 不跟随显示配置 (D5)"
         );
+    }
+
+    // ---- loglens-adoption T3: 分析面板图标/反馈 ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        use danqing::srgb_to_linear;
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    fn result_app(tag: &str) -> LogApp {
+        let mut app = LogApp::new_empty_at(Some(temp_cfg(tag)));
+        app.has_file = true;
+        app.schema = Some(Arc::new(danqing_log::jsonl::Schema {
+            columns: vec![
+                danqing_log::jsonl::Column {
+                    name: "level".into(),
+                    width_chars: 5,
+                },
+                danqing_log::jsonl::Column {
+                    name: "duration_ms".into(),
+                    width_chars: 11,
+                },
+            ],
+        }));
+        app.analysis_result = Some(Analysis {
+            field: "duration_ms".into(),
+            scope_rows: 5,
+            skipped: 0,
+            result: AnalysisResult::Numeric(danqing_log::analysis::NumericStats {
+                count: 5,
+                min: 1.0,
+                max: 5.0,
+                mean: 3.0,
+                p50: 3.0,
+                p95: 5.0,
+                p99: 5.0,
+                sampled: false,
+            }),
+        });
+        app
+    }
+
+    fn picker_app(tag: &str) -> LogApp {
+        let mut app = LogApp::new_empty_at(Some(temp_cfg(tag)));
+        app.has_file = true;
+        app.schema = Some(Arc::new(danqing_log::jsonl::Schema {
+            columns: vec![
+                danqing_log::jsonl::Column {
+                    name: "level".into(),
+                    width_chars: 5,
+                },
+                danqing_log::jsonl::Column {
+                    name: "duration_ms".into(),
+                    width_chars: 11,
+                },
+            ],
+        }));
+        app
+    }
+
+    fn layout_panel(panel: &mut AnalysisPanel) -> Rect {
+        let mut texts = TextBatch::new();
+        let size = panel.layout(Constraints::loose(Size::new(HIST_WIDTH, 600.0)), &mut texts);
+        Rect::new(Point::ZERO, size)
+    }
+
+    fn icon_ids(kinds: &[IconKind]) -> Vec<u16> {
+        use danqing::widget::{Icon, Widget};
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        for k in kinds {
+            Icon::new(*k).size(12.0).color(Color::BLACK).paint(
+                Rect::from_xywh(0.0, 0.0, 12.0, 12.0),
+                &mut rects,
+                &mut texts,
+            );
+        }
+        texts.icon_mask_ids()
+    }
+
+    #[test]
+    fn result_action_rows_paint_arrow_left_and_retry_masks() {
+        let app = result_app("t3-masks");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        let want = icon_ids(&[IconKind::ArrowLeft, IconKind::Retry]);
+        let got = texts.icon_mask_ids();
+        assert!(
+            want.iter().all(|id| got.contains(id)),
+            "动作行应画 ArrowLeft + Retry 掩码: {got:?}"
+        );
+        assert!(
+            !ACTION_BACK_LABEL.contains('←') && !ACTION_RERUN_LABEL.contains('↻'),
+            "动作行标签不得再含旧将就字符"
+        );
+
+        // 选择器态无动作行图标
+        let app = picker_app("t3-masks-picker");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(texts.icon_mask_ids().is_empty(), "选择器态不应画动作行图标");
+    }
+
+    #[test]
+    fn action_rows_hover_pressed_and_pointer() {
+        let app = result_app("t3-hover");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let row = ROW_BACK + 1;
+        let p = row_center(row);
+        let mut msgs = MsgQueue::default();
+
+        // hover：Pointer + hover_bg 底
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(panel.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.hover_bg)),
+            "动作行 hover 应画 hover_bg 底"
+        );
+
+        // press：无消息 + pressed_bg 底
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "按下当帧不得发消息");
+        assert_eq!(panel.pressed.get(), Some(row));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.pressed_bg)),
+            "动作行 pressed 应画 pressed_bg 底"
+        );
+        assert!(
+            !rects.instance_colors().contains(&lin(panel.hover_bg)),
+            "pressed 态不叠 hover_bg"
+        );
+
+        // release-inside → AnalysisBack
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalysisBack))),
+            "release-inside 发 AnalysisBack"
+        );
+        assert_eq!(panel.pressed.get(), None);
+
+        // CursorLeft 清 hover + pressed + 手型
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        panel.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(panel.hover.get(), None);
+        assert_eq!(panel.pressed.get(), None);
+        assert_eq!(panel.cursor_icon(), None);
+
+        // 不可点行不给手型
+        panel.event(&Event::CursorMoved(row_center(0)), area, &mut msgs);
+        assert_eq!(panel.hover.get(), None);
+        assert_eq!(panel.cursor_icon(), None);
+    }
+
+    #[test]
+    fn picker_rows_paint_pressed_fill_and_drag_out_cancels() {
+        let app = picker_app("t3-picker");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let p = row_center(2);
+        let mut msgs = MsgQueue::default();
+        panel.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(panel.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.accent)),
+            "picker 行 hover 仍用 accent 填充"
+        );
+
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(panel.accent_pressed)),
+            "picker 行 pressed 应画 accent 压一档填充"
+        );
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(panel.accent_ink)),
+            "picker 行 pressed 前景仍为 accent_ink"
+        );
+
+        // 拖到别行：pressed 清空、抬起不触发
+        panel.event(&Event::CursorMoved(row_center(1)), area, &mut msgs);
+        assert_eq!(panel.pressed.get(), None, "拖出行应清 pressed");
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: row_center(1),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalyzeField(_)))),
+            "拖出后抬起不得触发分析"
+        );
+    }
+
+    #[test]
+    fn picker_press_cancels_when_result_arrives_before_release() {
+        let mut app = result_app("t3-mode-switch");
+        let saved = app.analysis_result.clone().expect("result_app 带结果");
+        app.analysis_result = None;
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let row_center =
+            |r: usize| Point::new(HIST_WIDTH / 2.0, PAD_Y + r as f32 * ROW_H + ROW_H / 2.0);
+        let p = row_center(1);
+        let mut msgs = MsgQueue::default();
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert_eq!(panel.pressed.get(), Some(1));
+        // 后台分析在按下期间交付结果 → 模式切换成结果视图
+        app.analysis_result = Some(saved);
+        panel.sync(&app);
+        assert_eq!(panel.pressed.get(), None, "picker→result 切换应清锚点");
+        assert_eq!(panel.hover.get(), None, "模式切换应清 hover");
+        panel.event(
+            &Event::MouseInput {
+                button: danqing::event::MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::AnalysisBack))),
+            "picker 锚点不得被错当结果态 Back 行触发"
+        );
+        assert!(panel.cursor_icon().is_none(), "切换后无 hover 不应残留手型");
+    }
+
+    #[test]
+    fn hit_area_covers_painted_panel_and_clears_when_hidden() {
+        let mut app = result_app("t3-hit");
+        let mut panel = AnalysisPanel::new();
+        panel.sync(&app);
+        let area = layout_panel(&mut panel);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        panel.paint(area, &mut rects, &mut texts);
+        let hit = panel.hit_area().expect("可见面板应有 hit_area");
+        assert!(hit.contains(Point::new(HIST_WIDTH / 2.0, PAD_Y + ROW_H / 2.0)));
+        app.histogram_visible = false;
+        panel.sync(&app);
+        assert_eq!(panel.hit_area(), None, "隐藏后 hit_area 应为 None");
     }
 }

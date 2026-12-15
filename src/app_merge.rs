@@ -282,6 +282,10 @@ impl LogApp {
         let n = m.apply_trace(hits, out.anchor);
         m.trace = Some(out.value.clone());
         m.top_row = m.selected.saturating_sub(3) as f64; // 锚行上方留三行上下文
+        // SPEC-live-tail-follow D2 修订② (review 五轴#1): 追踪跳行 = 意图类
+        // 导航 → 脱合并跟随。直写点不经 set_top —— 审计表按 set_top 盘点必漏,
+        // 不修则下一波合流「钉尾覆盖锚定」把追踪中的用户拽回尾。
+        m.follow = false;
         self.set_notice(
             format!(
                 "追踪 \"{}\" · 命中 {n} 行 ({} ms)",
@@ -313,6 +317,18 @@ impl LogApp {
             Some(saved) => fresh.apply_saved_params(&saved),
             None => 0,
         };
+        // SPEC-live-tail-follow D4①/D2: 首次进合并默认钉尾跟随 (时间线尾 = 最新
+        // 事件, live 合并开箱即跟); 重建 (旧 bundle 在场) **在跟才钉** —— 钉尾
+        // 覆盖 carry 选中 (与追加同「钉尾覆盖锚定」语义), 不在跟照旧 carry 保位。
+        // A/B: 摘本块 → `merge_entry_pins_tail_and_follows` /
+        // `merge_rebuild_with_follow_pins_tail_keeps_follow` 双红。
+        let old_follow = self.merge.as_ref().is_some_and(|m| m.follow);
+        if self.merge.is_none() || old_follow {
+            fresh.follow = true;
+            // SPEC-bottom-clamp D3: 入口钉底先写视口镜像 (tick 逐帧续写), pin 取视觉底。
+            fresh.viewport_rows = self.viewport_rows();
+            fresh.pin_tail();
+        }
         self.merge = Some(fresh);
         self.workspace = Workspace::Merge;
         if rejected > 0 {

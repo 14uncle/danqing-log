@@ -3,7 +3,76 @@
 //! LogApp · 状态栏与提示簇: notice 生命周期、底栏合成、Loading 文案。
 use super::*;
 
+/// 心跳秒表文本 (SPEC-live-tail-liveness D2): 累计运行时长 → `HH:MM:SS`。
+///
+/// 超 24 小时小时位继续涨 (不换日) —— 它度量的是「进程活了多久」, 不是日期。
+/// 为什么不取本地墙钟: 产品零时间库 (Cargo 无 chrono), 取本地时区要给
+/// windows crate 加 feature —— 不为一个心跳引; 累计时长与墙钟同形, 判读不变。
+pub(crate) fn heartbeat_text(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
 impl LogApp {
+    /// 每帧心跳 (SPEC-live-tail-liveness D2): 推进秒表, 秒变且跟随态才重建
+    /// 底栏串 —— 底栏重绘是纯开销, 不允许每帧刷 (D2 刷新节流)。
+    ///
+    /// 时钟经参数注入 (`ctx.now` / `ctx.elapsed`, 框架每帧提供) 而非内部取时:
+    /// 测试要造任意秒数, 不能靠 sleep (家法: 时钟可注入)。
+    /// D4 的**跨帧断档检测**挂在这条每帧入口上 (tick 本体耗时归因在 tick 收尾处)。
+    pub(crate) fn heartbeat_tick(&mut self, now: Instant, elapsed: Duration) {
+        self.tick_count = self.tick_count.saturating_add(1);
+        // D4 断档检测: 卡顿**恢复后的第一帧**把「卡了多久 + 停在哪一阶段」落日志
+        // —— 论坛反馈的「卡死过两次」正是可恢复卡顿, 这条是它唯一的自证渠道。
+        // 永久卡死时日志自然不写 (整个 UI 都停了), 那是另一种题。
+        // 前两帧是 GPU 管线冷启动 (框架为它单独打「预渲染首帧耗时」), 不判断档。
+        if self.tick_count > STALL_WARMUP_FRAMES {
+            if let Some(gap) = stall_gap(self.last_tick, now) {
+                log::warn!(
+                    "UI 主线程卡顿 {:?} (上次停在阶段: {})",
+                    gap,
+                    self.last_phase
+                );
+            }
+        }
+        let sec = elapsed.as_secs();
+        if sec == self.heartbeat_sec {
+            return;
+        }
+        self.heartbeat_sec = sec;
+        if self.cur_follow() && self.heartbeat_may_refresh() {
+            self.refresh_status();
+        }
+    }
+
+    /// 心跳秒刷的闸 (D2, review 并账): 常驻错误 (P27「错误不自己消失」) /
+    /// 在途过滤 / 在途搜索期间**不刷** —— 这三类串是一次性写死的瞬时或错误态,
+    /// 被每秒一次的整串重建覆盖就是静默抖动 (失败形态: 搜索栏输 `(` 回车,
+    /// 红字「正则无效」在默认跟随态下 1 秒内自己变回常态串)。
+    ///
+    /// 秒表停一下无害: 用户的下一个动作 / 结果落地都会把串重建回来。
+    fn heartbeat_may_refresh(&self) -> bool {
+        // 在途搜索 = 已登记查询但命中导航尚未落地 (落地点见 tick 的 search_job.poll)
+        let search_in_flight = !self.search_query.is_empty() && self.search.is_none();
+        !(self.status_error || self.filter_pending || search_in_flight)
+    }
+
+    /// 心跳段 (SPEC-live-tail-liveness D2): 跟随态才非空, 形如 ` 00:12:34`。
+    ///
+    /// 跟随态读 [`LogApp::cur_follow`] (单文件/合并单点路由) —— 合并视图的
+    /// 「跟随」与单文件的 `FOLLOW` 各用各的既有标签, 只在这里追加同一段秒表。
+    fn heartbeat_segment(&self) -> String {
+        if self.cur_follow() {
+            format!(" {}", heartbeat_text(self.heartbeat_sec))
+        } else {
+            String::new()
+        }
+    }
+
     /// 合成底栏状态：base + 模式 + 过滤 + 搜索。job 在途时整行被 loading 覆盖。
     /// loading 显示三元 (底栏动词，文件名，进度细节): job 在途才有。
     /// refresh_status 的整行覆盖源 (计算与 mutation 分离)。
@@ -90,6 +159,8 @@ impl LogApp {
             if m.follow {
                 s.push_str(" · 跟随");
             }
+            // SPEC-live-tail-liveness D2: 心跳秒表 (合并态同语义)
+            s.push_str(&self.heartbeat_segment());
             // T7: 断流源计数常驻 (弹层行内也有标记) —— 「这条时间线有一部分
             // 不再更新」必须随时可见，否则用户拿旧行当实时。
             let stale = m.sources.iter().filter(|s| s.stale).count();
@@ -103,7 +174,9 @@ impl LogApp {
             return;
         }
         if let Some((verb, name, detail)) = self.loading_parts() {
-            self.set_status(format!("{verb} {name} · {detail}"));
+            // 追平/重建期也挂心跳: 「大追平是不是卡住了」同样要看秒表 (D2)
+            let hb = self.heartbeat_segment();
+            self.set_status(format!("{verb} {name} · {detail}{hb}"));
             // 无旧文件才上占位文案 (有旧文件：列表照画，进度只上底栏)
             self.loading_label = if self.has_file {
                 None
@@ -157,6 +230,13 @@ impl LogApp {
         }
         if self.follow {
             s.push_str(" · FOLLOW");
+        }
+        // SPEC-live-tail-liveness D2: 心跳秒表 (跟随态才非空)
+        s.push_str(&self.heartbeat_segment());
+        // SPEC-live-tail-liveness D3: 连续 N 轮读不到文件 ⇒ 明示受阻。它解释的是
+        // 「心跳在走但没有新行」的第三种可能 —— 不是没输出, 是拿不到输出。
+        if self.tail_fail_streak >= TAIL_FAIL_ALERT {
+            s.push_str(" · 追新受阻");
         }
         // notice **不进这个串** —— 它是第二条通道，由 `LogView::paint` 单独取色单独
         // 落笔 (T11)。此前把它拼进来，结果是同一句话被画两遍 (串尾一遍、notice 段

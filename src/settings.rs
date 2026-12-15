@@ -12,12 +12,12 @@ use std::any::Any;
 
 use danqing::event::MouseButton;
 use danqing::widget::{
-    Box as UiBox, Button, Center, CloseButton, Column, Dropdown, EventResult, MsgQueue, Overlay,
-    Padding, Row, Switch, Tabs, Text, TextInput, Widget,
+    Box as UiBox, Button, Center, CloseButton, Column, EmptyState, EventResult, IconKind, MsgQueue,
+    Node, Overlay, Padding, Row, SegmentedControl, Switch, Tabs, Text, TextInput, Widget,
 };
 use danqing::{
-    Color, Constraints, Edges, Event, Key, LightTheme, NamedKey, Point, Rect, RectBatch, Size,
-    TextBatch, Theme,
+    AnimationCtx, Color, Constraints, Edges, Event, ImageBatch, Key, LightTheme, NamedKey, Point,
+    Rect, RectBatch, Shadow, Size, TextBatch, Theme,
 };
 
 use crate::LogApp;
@@ -34,6 +34,11 @@ const CARD_PAD_X: f32 = 24.0;
 /// 挤出小窗 —— 框架不裁剪, 溢出画到卡外就点不中了; 超出折叠进「还有 N 列」
 /// 尾行, 顺带让尾行实机可达)。
 const POPOVER_ROWS_MAX: usize = 12;
+
+/// 空态槽高 (SPEC-ui-empty-state N3/N5): `EmptyState` 内容自然高 ≈ 108
+/// (icon 48 + 间距 20 + 两行文本 40, 全走 token) + 呼吸 = 140。二显一壳的
+/// 空态侧按此收口 (填充语义见 `SwapWhen` 结构注), 内容在槽内居中。
+const EMPTY_SLOT_H: f32 = 140.0;
 
 /// 内容区宽度 = 卡片宽 - 左右内边距。
 ///
@@ -63,26 +68,234 @@ const PANEL_CONTENT_H: f32 = 211.0; // 2026-09-28: 快捷键页加 Ctrl+R 追踪
 /// 行文同号, 各写一个 14 会漂)。
 const BODY_SIZE: u16 = crate::view::FONT_SIZE;
 
-/// 弹层/设置卡壳 (bg **取值**传入 —— 传 `&T` 会被不透明返回类型捕获生命周期):
-/// 不透明底 + 圆角 + 内边距 + 定宽。内容列走 [`card_column`] (五卡同形)。
+/// 卡圆角 (卡底与软阴影同源共用 —— 阴影与卡圆角同心是观感判据)。
+const CARD_RADIUS: f32 = 12.0;
+
+/// 浮层软阴影档位 (SPEC-ui-visual-depth Q2: 层次 lg/md/md)。
+#[derive(Clone, Copy)]
+enum Elev {
+    /// 弹层浮卡 (导出格式 / 显示列 / 字段查询 / 会话 / 合并源)。
+    Md,
+    /// 居中模态大卡 (设置卡 / 升级提示)。
+    Lg,
+}
+
+/// 浮层软阴影壳 (SPEC-ui-visual-depth): 在子件 (卡底圆角矩形) **之前**铺
+/// `Theme::shadow_*` token 阴影 —— `push_soft_shadow` 契约: 同层先画阴影后画
+/// 实体, 靠绘制顺序遮叠, 不 `push_layer`。委托面照 `Center` 先例 (8 方法 +
+/// `children` 双口); focus/IME/hit 查询走 `children()` 遍历 (Center 同构)。
+///
+/// 阴影参数 **sync 每帧**从主题取 —— 构造期烘死是既有教训 (card_shell 底色同款,
+/// 回归锁 `settings_card_background_follows_theme_switch` 的病灶)。
+struct SoftShadow {
+    elev: Elev,
+    shadow: Shadow,
+    child: Node,
+}
+
+impl SoftShadow {
+    fn new(elev: Elev, child: impl Widget + 'static) -> Self {
+        Self {
+            elev,
+            // 占位值; sync 每帧从主题真取 (不烘死)。
+            shadow: Shadow {
+                offset: Point::new(0.0, 0.0),
+                blur_radius: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            child: Box::new(child),
+        }
+    }
+}
+
+impl Widget for SoftShadow {
+    fn sync(&mut self, state: &dyn std::any::Any) {
+        self.child.sync(state);
+        if let Some(app) = state.downcast_ref::<LogApp>() {
+            let t = app.theme.theme();
+            self.shadow = match self.elev {
+                Elev::Md => t.shadow_md(),
+                Elev::Lg => t.shadow_lg(),
+            };
+        }
+    }
+
+    fn animate(&mut self, ctx: &AnimationCtx) {
+        self.child.animate(ctx);
+    }
+
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        self.child.layout(constraints, texts)
+    }
+
+    fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        let s = self.shadow;
+        rects.push_soft_shadow(area, CARD_RADIUS, s.offset, s.blur_radius, s.color);
+        self.child.paint(area, rects, texts);
+    }
+
+    fn paint_image(&self, area: Rect, images: &mut ImageBatch) {
+        self.child.paint_image(area, images);
+    }
+
+    fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.child.event(event, area, msgs)
+    }
+
+    fn children(&self) -> &[Node] {
+        std::slice::from_ref(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        std::slice::from_mut(&mut self.child)
+    }
+}
+
+/// 条件显形壳 (SPEC-ui-empty-state Q2): 同一列位按态二显一 —— pred 真显 `a`,
+/// 否则显 `b`。框架无通用 `bind_visible` (Scrollable 同名物是滚动语义); 若只
+/// 挂单件留隐位, Column/Flow 的 gap 无条件计 (`layout::distribute` 按子件数
+/// 平摊), 隐件会留 16px 幽灵缝 —— 二显一从结构上免掉。委托面照 `Center`
+/// 先例; `children()` 只出活动侧 (防隐藏侧进焦点遍历/命中)。
+///
+/// `b_slot_h` = b 侧**定高槽位**: `EmptyState::layout` 是填充语义 (返回约束
+/// 上限, 内容 paint 期居中 —— 2026-12-15 实机缺陷根因), 原样交给 Column 会把
+/// 整列撑满、兄弟件全被推出卡外; 定高槽位把它收进内容自然高 + 呼吸。
+struct SwapWhen {
+    show_a: bool,
+    a: Node,
+    b: Node,
+    when: Box<dyn Fn(&LogApp) -> bool>,
+    b_slot_h: f32,
+}
+
+impl SwapWhen {
+    fn new(
+        when: impl Fn(&LogApp) -> bool + 'static,
+        a: impl Widget + 'static,
+        b: impl Widget + 'static,
+        b_slot_h: f32,
+    ) -> Self {
+        Self {
+            show_a: true,
+            a: Box::new(a),
+            b: Box::new(b),
+            when: Box::new(when),
+            b_slot_h,
+        }
+    }
+
+    fn active(&self) -> &Node {
+        if self.show_a { &self.a } else { &self.b }
+    }
+
+    fn active_mut(&mut self) -> &mut Node {
+        if self.show_a {
+            &mut self.a
+        } else {
+            &mut self.b
+        }
+    }
+}
+
+impl Widget for SwapWhen {
+    fn sync(&mut self, state: &dyn std::any::Any) {
+        if let Some(app) = state.downcast_ref::<LogApp>() {
+            self.show_a = (self.when)(app);
+        }
+        self.a.sync(state);
+        self.b.sync(state);
+    }
+
+    fn animate(&mut self, ctx: &AnimationCtx) {
+        self.a.animate(ctx);
+        self.b.animate(ctx);
+    }
+
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        if self.show_a {
+            self.a.layout(constraints, texts)
+        } else {
+            // 定高槽位 (见结构注): 空态侧按 b_slot_h 收口, 不拿约束上限
+            let slot = Size::new(constraints.max_width, self.b_slot_h);
+            self.b.layout(Constraints::loose(slot), texts);
+            constraints.constrain(slot)
+        }
+    }
+
+    fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.active().paint(area, rects, texts);
+    }
+
+    fn paint_image(&self, area: Rect, images: &mut ImageBatch) {
+        self.active().paint_image(area, images);
+    }
+
+    fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.active_mut().event(event, area, msgs)
+    }
+
+    fn children(&self) -> &[Node] {
+        std::slice::from_ref(self.active())
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        std::slice::from_mut(self.active_mut())
+    }
+}
+
+/// N3 空态 (SPEC-ui-empty-state A3): 会话卡零会话。图标 `Save` (贴说明里
+/// 「命名保存」的动作 —— 原 `List` 画出来是台账打勾形, 2026-12-15 用户裁换);
+/// 文案静态 (EmptyState 无 bind_title, 组件限制)。
+fn empty_sessions_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "暂无会话")
+        .icon(IconKind::Save)
+        .description("调好过滤 / 搜索 / 摆列后, 可在下方命名保存")
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// N5 空态 (A5): 合并源卡未加源。图标 `Plus` (指路「加源…」同义)。
+fn empty_merge_sources_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "尚未添加源")
+        .icon(IconKind::Plus)
+        .description("点「加源…」把日志文件加进合并")
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// 弹层浮卡壳 (bg **取值**传入 —— 传 `&T` 会被不透明返回类型捕获生命周期):
+/// 不透明底 + 圆角 + 内边距 + 定宽 + `shadow_md` 投影。内容列走 [`card_column`]。
+/// 模态大卡 (设置卡/升级提示) 走 [`modal_card_shell`] 升 `shadow_lg` 档。
 ///
 /// 底色用 `background()` 而非 `surface()`: `surface` 是 `rgba(1,1,1,0.72)`
 /// (**半透明**, 框架的玻璃感), `surface_variant` 深色下也是半透明
 /// —— 主题里唯一两种配色都**不透明**的就是 `background()` (清屏 fallback 色,
 /// 必然是实色)。用户要求面板背景不透明, 故用它。
 ///
-/// **不描边** (用户 2026-09-13 定)。与底层的区分交给 scrim 就够: 卡外被压暗
-/// (实测 (18,18,24)), 卡内是不透明的 `background()` ((25,25,32))。
+/// **不描边** (用户 2026-09-13 定)。与底层的区分 = **scrim + 投影双层**
+/// (2026-12-14 visual-depth 起): 卡外被压暗 (实测 (18,18,24)) 之外, 卡沿再铺
+/// token 软阴影拉开悬浮层次; 卡内是不透明的 `background()` ((25,25,32))。
 /// 原先那圈 `border()` 在暗色下会渲染成 (131,131,135) 的亮框, 是**重复**的一道
 /// (scrim 已经在做区分) 且过重。注: `UiBox` 不调 `.border_color()` 就完全不画边,
-/// 所以这里是删掉而不是把 width 置 0。
+/// 所以这里是删掉而不是把 width 置 0。阴影**不是描边**, 不复活那圈边。
 /// 底色走**绑定**而非构造值: `view()` 只在启动时求值一次, 构造态的颜色
 /// 不会跟着主题切换走 (与标题栏同款的坑)。浅色启动、切到暗色 → 暗色 scrim 上
 /// 浮着一张浅色卡。回归锁: `settings_card_background_follows_theme_switch`。
 fn card_shell(bg: Color, body: impl Widget + 'static) -> impl Widget {
+    SoftShadow::new(Elev::Md, card_box(bg, body))
+}
+
+/// 模态大卡壳 (设置卡 + 升级提示): 与 [`card_shell`] 同壳, 投影升 `shadow_lg`
+/// 档 —— 居中模态大卡的悬浮高度与小浮卡不同, 一档会抹平层次
+/// (SPEC-ui-visual-depth A1/Q2)。
+fn modal_card_shell(bg: Color, body: impl Widget + 'static) -> impl Widget {
+    SoftShadow::new(Elev::Lg, card_box(bg, body))
+}
+
+/// 卡壳本体 (不带投影, 被 [`card_shell`] / [`modal_card_shell`] 包裹):
+/// 不透明底 + 圆角 + 内边距 + 定宽。
+fn card_box(bg: Color, body: impl Widget + 'static) -> impl Widget {
     UiBox::new(bg)
         .bind_color(|app: &LogApp| app.theme.theme().background())
-        .radius(12.0)
+        .radius(CARD_RADIUS)
         .child(Padding::new(
             Edges {
                 top: 24.0,
@@ -121,44 +334,55 @@ pub(crate) fn settings_overlay(theme: config::AppTheme) -> impl Widget {
 /// 「关于」页签里, 摆在页签外会与页签内容同屏重复 (用户指出)。
 fn settings_card(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    let content_w = content_width();
-    card_shell(
+    modal_card_shell(
         t.background(),
-        card_column().child(close_row()).child(
-            Tabs::new(&t)
-                // ⚠ 页签顺序的**唯一真身** —— `LogApp::settings_tab` 存的就是
-                // 这里的下标 (0 = 常规 / 1 = 快捷键 / 2 = 许可 / 3 = 关于)。
-                // main.rs 那两处注释一律指向本处, 别在那边再列一份序号:
-                // 2026-09-13 加「常规」时就因为两处各写了一份而漂过一次。
-                // 顺序理由: 常规在前 (设置卡首屏 = 设置), 关于居末 (产品线惯例);
-                // 许可 (SPEC-v1x-licensing D8) 在快捷键后、关于前。
-                // 别处要引用「许可」下标, 用同文件相邻的 [`LICENSE_TAB_INDEX`] 常量。
-                .tab("常规")
-                .tab("快捷键")
-                .tab("许可")
-                .tab("关于")
-                .child(panel_box(general_content()))
-                .child(panel_box(shortcuts_section(content_w)))
-                .child(panel_box(license_content(content_w)))
-                .child(panel_box(about_content(content_w)))
-                // 页签选择留在应用状态里: 重开卡片停在上次那页 (比每次弹回
-                // 第一页更省事), 且 Esc/点遮罩关闭不丢。
-                .bind(|app: &LogApp| app.settings_tab)
-                // 页签**颜色**必须每帧重取 —— `Tabs::new(&t)` 是构造值,
-                // 不挂这个绑定的话切主题时页签名会停在旧主题色
-                // (浅色启动切暗色 → 深灰字压暗底, 读不了)。
-                // 回归锁: `settings_card_tabs_follow_theme_switch`。
-                .bind_theme(|app: &LogApp| app.theme.theme())
-                // 更新角标挂「关于」页签 (腿 A): 生产现查 hint() (与提示行
-                // 同源); 测试经 update_hint_override 注入两态 (不碰全局 publish)。
-                .bind_tab_badge(ABOUT_TAB_INDEX, |app: &LogApp| {
-                    app.update_hint_override
-                        .get()
-                        .unwrap_or_else(|| crate::app_update::hint().is_some())
-                })
-                .on_change(Msg::SelectSettingsTab),
-        ),
+        card_column().child(close_row()).child(settings_tabs(&t)),
     )
+}
+
+/// 页签栏 (四页签 + 矢量图标)。
+///
+/// ⚠ 页签顺序的**唯一真身** —— `LogApp::settings_tab` 存的就是这里的下标
+/// (0 = 常规 / 1 = 快捷键 / 2 = 许可 / 3 = 关于)。main.rs 那两处注释一律指向
+/// 本处, 别在那边再列一份序号: 2026-09-13 加「常规」时就因为两处各写了一份
+/// 而漂过一次。顺序理由: 常规在前 (设置卡首屏 = 设置), 关于居末 (产品线惯例);
+/// 许可 (SPEC-v1x-licensing D8) 在快捷键后、关于前。别处要引用「许可」下标,
+/// 用同文件相邻的 [`LICENSE_TAB_INDEX`] 常量。
+///
+/// 图标 (icon-adoption): 颜色由框架跟随页签文字四态, 无需另绑; `.tab_icon`
+/// 附着最近一次 `.tab`。抽成函数 = 图标增宽后的布局守卫可测单点
+/// (`settings_tabs_with_icons_fit_content_width`)。
+fn settings_tabs(t: &config::LogTheme) -> Tabs {
+    let content_w = content_width();
+    Tabs::new(t)
+        .tab("常规")
+        .tab_icon(IconKind::Settings)
+        .tab("快捷键")
+        .tab_icon(IconKind::List)
+        .tab("许可")
+        .tab_icon(IconKind::Key)
+        .tab("关于")
+        .tab_icon(IconKind::Info)
+        .child(panel_box(general_content()))
+        .child(panel_box(shortcuts_section(content_w)))
+        .child(panel_box(license_content(content_w)))
+        .child(panel_box(about_content(content_w)))
+        // 页签选择留在应用状态里: 重开卡片停在上次那页 (比每次弹回
+        // 第一页更省事), 且 Esc/点遮罩关闭不丢。
+        .bind(|app: &LogApp| app.settings_tab)
+        // 页签**颜色**必须每帧重取 —— `Tabs::new(t)` 是构造值,
+        // 不挂这个绑定的话切主题时页签名会停在旧主题色
+        // (浅色启动切暗色 → 深灰字压暗底, 读不了)。
+        // 回归锁: `settings_card_tabs_follow_theme_switch`。
+        .bind_theme(|app: &LogApp| app.theme.theme())
+        // 更新角标挂「关于」页签 (腿 A): 生产现查 hint() (与提示行
+        // 同源); 测试经 update_hint_override 注入两态 (不碰全局 publish)。
+        .bind_tab_badge(ABOUT_TAB_INDEX, |app: &LogApp| {
+            app.update_hint_override
+                .get()
+                .unwrap_or_else(|| crate::app_update::hint().is_some())
+        })
+        .on_change(Msg::SelectSettingsTab)
 }
 
 /// 「许可」页签下标 —— 与 `.tab()` 链同文件相邻, 是唯一合法引用点 (T7 升级
@@ -178,14 +402,14 @@ fn general_content() -> impl Widget {
     Column::new()
         .gap(16.0)
         .cross_center()
-        .child(theme_dropdown())
+        .child(theme_row())
         .child(histogram_switch())
 }
 
 /// 「显示级别侧栏」开关 (P37 / T20)。
 ///
 /// **为什么需要它**: 侧栏被 `Ctrl+L` 收起后, 界面上没有任何「如何找回」的入口 ——
-/// 侧栏顶部那行只读提示随侧栏**一起消失**。⚙ 是设置卡的唯一入口, 找回入口就该在这儿。
+/// 侧栏顶部那行只读提示随侧栏**一起消失**。底栏「设置」是设置卡的唯一入口, 找回入口就该在这儿。
 ///
 /// **与 Ctrl+L 双向同步是免费得到的**: 开关读的是 `app.histogram_visible`, 两条路
 /// 改的是同一个状态、走同一个 `save_config` (整文件同源, 见 `config.rs` 的约定),
@@ -204,7 +428,7 @@ fn histogram_switch() -> impl Widget {
                 .bind(|app: &LogApp| app.histogram_visible)
                 // `Switch::new()` 烘的是浅色 token —— 视图树只建一次, 不挂绑定
                 // 就会「切到暗色后开关轨道还是浅色的」(`Switch::bind_theme` 的 doc
-                // 正是为这个写的)。与 `theme_dropdown` 同法。
+                // 正是为这个写的)。与 `theme_selector` 同法。
                 .bind_theme(|app: &LogApp| app.theme.theme())
                 .on_toggle(|| Msg::ToggleHistogram),
         )
@@ -305,37 +529,44 @@ fn key_input_box() -> impl Widget {
 /// 不会留残色。radius/padding 取自构造主题的间距 token —— 明暗两主题的
 /// 间距 token 相同, 只有颜色流动, 故构造期取哪个都无碍。
 fn license_buttons_row() -> impl Widget {
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
-    let mut row = Row::new().gap(8.0).cross_center().child(
-        Button::themed(&LightTheme, label("激活"))
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .on_click(|| Msg::ActivateLicenseClicked),
-    );
+    let mut row = Row::new().gap(8.0).cross_center().child(activate_btn());
     if show_purchase_button() {
-        row = row.child(
-            // 购买在途时标签变「购买中…」(与 main.rs 的防重入闸配对;
-            // 按钮藏不了 —— 无运行时显隐绑定 —— 至少文案不撒谎)。
-            Button::themed(
-                &LightTheme,
-                Text::bind(|app: &LogApp| {
-                    if app.purchase_in_flight {
-                        "购买中…".to_string()
-                    } else {
-                        "获取付费层".to_string()
-                    }
-                })
-                .font_size(BODY_SIZE)
-                .color(Color::WHITE),
-            )
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .on_click(|| Msg::PurchasePaidLayer),
-        );
+        row = row.child(purchase_btn(|| Msg::PurchasePaidLayer));
     }
     row
+}
+
+/// 「激活」(许可页): 购买在途压淡禁点 —— 许可操作互斥, 防并发许可写
+/// (SPEC-ui-interaction-states A2; disabled 自带事件拦截 + 焦点跳过)。
+fn activate_btn() -> Button {
+    Button::themed(&LightTheme, accent_label("激活"))
+        .icon(IconKind::Check)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_disabled(|app: &LogApp| app.purchase_in_flight)
+        .on_click(|| Msg::ActivateLicenseClicked)
+}
+
+/// 「获取付费层」(许可页 + 升级对话框两处同用): 购买在途 = 框架加载脉冲
+/// (隐字隐图标只留脉冲)。旧「购买中…」文案切换退役 —— 手搓在途表现拆除,
+/// 统一走框架共享辅助 (SPEC-ui-interaction-states A1)。
+fn purchase_btn(on_click: impl Fn() -> Msg + 'static) -> Button {
+    Button::themed(&LightTheme, accent_label("获取付费层"))
+        .icon(IconKind::Star)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_loading(|app: &LogApp| app.purchase_in_flight)
+        .on_click(on_click)
+}
+
+/// 「已有 key？去激活」(升级对话框): 购买在途压淡禁点 (A2 许可互斥)。
+fn deactivate_btn() -> Button {
+    Button::themed(&LightTheme, accent_label("已有 key？去激活"))
+        .icon(IconKind::Key)
+        .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+        .bind_disabled(|app: &LogApp| app.purchase_in_flight)
+        .on_click(|| Msg::UpgradeGotoActivate)
 }
 
 /// 「获取付费层」按钮显隐 (D8): 便携版在 `PURCHASE_URL` 回填前**隐藏**
@@ -366,35 +597,11 @@ fn license_feedback_text() -> impl Widget {
 /// 任一入口按钮 —— 故卡面无独立关闭钮。
 pub(crate) fn upgrade_overlay(theme: config::AppTheme) -> impl Widget {
     let t = theme.theme();
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
-    let mut buttons = Row::new().gap(8.0).cross_center().child(
-        Button::themed(&LightTheme, label("已有 key？去激活"))
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .on_click(|| Msg::UpgradeGotoActivate),
-    );
+    let mut buttons = Row::new().gap(8.0).cross_center().child(deactivate_btn());
     if show_purchase_button() {
-        buttons = buttons.child(
-            Button::themed(
-                &LightTheme,
-                Text::bind(|app: &LogApp| {
-                    if app.purchase_in_flight {
-                        "购买中…".to_string()
-                    } else {
-                        "获取付费层".to_string()
-                    }
-                })
-                .font_size(BODY_SIZE)
-                .color(Color::WHITE),
-            )
-            .bind_color(|app: &LogApp| app.theme.theme().accent())
-            .on_click(|| Msg::UpgradePurchase),
-        );
+        buttons = buttons.child(purchase_btn(|| Msg::UpgradePurchase));
     }
-    let card = card_shell(
+    let card = modal_card_shell(
         t.background(),
         card_column()
             .child(
@@ -447,33 +654,50 @@ pub(crate) fn export_menu_overlay_jsonl(theme: config::AppTheme) -> impl Widget 
 
 /// 卡体 (壳见 [`card_shell`]): 标题 + 格式钮行。
 fn export_menu_card(bg: Color, jsonl: bool) -> impl Widget {
-    let label = |s: &str| {
-        Text::new(s.to_string())
-            .font_size(BODY_SIZE)
-            .color(Color::WHITE)
-    };
     let mut rows = Column::new()
         .gap(12.0)
         .cross_center()
-        .child(format_btn(label("原始行"), || {
-            Msg::ExportFormatChosen(ExportPick::Raw)
-        }));
+        .child(export_format_btn(ExportPick::Raw, "原始行"));
     if jsonl {
         rows = rows
-            .child(format_btn(label("JSON 美化"), || {
-                Msg::ExportFormatChosen(ExportPick::Pretty)
-            }))
-            .child(format_btn(label("CSV"), || {
-                Msg::ExportFormatChosen(ExportPick::Csv)
-            }));
+            .child(export_format_btn(ExportPick::Pretty, "JSON 美化"))
+            .child(export_format_btn(ExportPick::Csv, "CSV"));
     }
     card_shell(bg, card_column().child(card_title("导出格式")).child(rows))
 }
 
-fn format_btn(label: Text, on_click: impl Fn() -> Msg + 'static) -> impl Widget {
-    Button::themed(&LightTheme, label)
+/// accent 底按钮标签: 正文号 + `on_accent` 墨色 (每帧绑定, 防构造期烘死)。
+///
+/// 暗色亮 accent 下白字不过 AA 时自动退页面底色墨水; 许可页 / 升级提示 /
+/// 导出格式三处同用 (icon-adoption 收口, 原三份逐字同形闭包)。
+fn accent_label(text: &str) -> Text {
+    Text::new(text.to_string())
+        .font_size(BODY_SIZE)
+        .bind_color(|app: &LogApp| app.theme.theme().on_accent())
+}
+
+/// accent 底通用钮: 可选前置图标 (icon-adoption)。图标色随主题走 `on_accent`
+/// —— `Button` 无 `bind_theme`, 构造期默认是 `LightTheme.on_accent()` 静态值,
+/// 不绑会在暗色主题里留残色。
+fn format_btn(icon: Option<IconKind>, label: Text, on_click: impl Fn() -> Msg + 'static) -> Button {
+    let button = match icon {
+        Some(kind) => Button::themed(&LightTheme, label).icon(kind),
+        None => Button::themed(&LightTheme, label),
+    };
+    button
         .bind_color(|app: &LogApp| app.theme.theme().accent())
+        .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
         .on_click(on_click)
+}
+
+/// 导出格式钮 (原始行 / JSON 美化 / CSV 三处同用): 导出在途压淡禁点 ——
+/// 20s 级窗口的可见反馈 (SPEC-ui-interaction-states A3); 「已有导出进行中」
+/// Warn 保留作后手。
+fn export_format_btn(pick: ExportPick, label_text: &str) -> Button {
+    format_btn(None, accent_label(label_text), move || {
+        Msg::ExportFormatChosen(pick)
+    })
+    .bind_disabled(|app: &LogApp| app.export_job.is_running())
 }
 
 /// 列管理弹层 (SPEC-v1x-table-column-config D3, 裁定①): 表头「列…」按钮/右键入口,
@@ -539,9 +763,10 @@ fn col_menu_card(bg: Color) -> impl Widget {
             .child(card_title("显示列"))
             .child(col_menu_rows())
             .child(format_btn(
+                Some(IconKind::Retry),
                 Text::new("恢复默认".to_string())
                     .font_size(BODY_SIZE)
-                    .color(Color::WHITE),
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::ResetColumns,
             )),
     )
@@ -616,9 +841,13 @@ struct SubmitInput {
     ti: TextInput,
     submit_rect: std::cell::Cell<Rect>,
     submit_hover: std::cell::Cell<bool>,
+    /// 提交钮 pressed 锚点（左键按下 → release-inside 才提交）。
+    submit_pressed: std::cell::Cell<bool>,
     /// 钮色 (sync 每帧从主题取 —— 构造值烘死会「浅色启动切暗色钮字发灰」)。
     submit_accent: Color,
     submit_idle: Color,
+    /// pressed 钮色（accent 向 text_primary 压 18%）。
+    submit_pressed_color: Color,
     /// 提交钮标签。
     submit_label: &'static str,
     /// 提交钮预留宽 (layout 定宽; 命中宽 paint 实测, picker 56 = 行为不变)。
@@ -645,8 +874,11 @@ impl SubmitInput {
                 .placeholder(placeholder, Color::rgb(0.45, 0.45, 0.48)),
             submit_rect: std::cell::Cell::new(Rect::default()),
             submit_hover: std::cell::Cell::new(false),
+            submit_pressed: std::cell::Cell::new(false),
             submit_accent: Color::rgb(0.18, 0.35, 0.60),
             submit_idle: Color::rgb(0.4, 0.4, 0.42),
+            submit_pressed_color: Color::rgb(0.18, 0.35, 0.60)
+                .lerp(Color::rgb(0.12, 0.12, 0.12), 0.18),
             submit_label,
             submit_w,
             focus_id,
@@ -669,6 +901,7 @@ impl Widget for SubmitInput {
             let t = app.theme.theme();
             self.submit_accent = t.accent();
             self.submit_idle = t.text_secondary();
+            self.submit_pressed_color = crate::ui_kit::pressed_over(self.submit_accent, &t);
         }
     }
 
@@ -695,8 +928,10 @@ impl Widget for SubmitInput {
         let line_h = texts.line_height(f32::from(BODY_SIZE));
         let base =
             area.origin.y + (area.size.height - line_h) / 2.0 + texts.ascent(f32::from(BODY_SIZE));
-        // hover 换 accent (发现性, Bar「字段…」同款)
-        let color = if self.submit_hover.get() {
+        // hover 换 accent / pressed 再压一档（发现性与按压反馈）
+        let color = if self.submit_pressed.get() {
+            self.submit_pressed_color
+        } else if self.submit_hover.get() {
             self.submit_accent
         } else {
             self.submit_idle
@@ -713,7 +948,16 @@ impl Widget for SubmitInput {
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
         match event {
             Event::CursorMoved(p) => {
-                self.submit_hover.set(self.submit_rect.get().contains(*p));
+                let inside = self.submit_rect.get().contains(*p);
+                self.submit_hover.set(inside);
+                if !inside {
+                    self.submit_pressed.set(false);
+                }
+                self.ti.event(event, area, msgs)
+            }
+            Event::CursorLeft => {
+                self.submit_hover.set(false);
+                self.submit_pressed.set(false);
                 self.ti.event(event, area, msgs)
             }
             Event::MouseInput {
@@ -721,7 +965,23 @@ impl Widget for SubmitInput {
                 pressed: true,
                 position,
                 ..
-            } if self.submit_rect.get().contains(*position) => self.submit(msgs),
+            } if self.submit_rect.get().contains(*position) => {
+                self.submit_pressed.set(true);
+                EventResult::Consumed
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position,
+                ..
+            } if self.submit_pressed.get() => {
+                self.submit_pressed.set(false);
+                if self.submit_rect.get().contains(*position) {
+                    self.submit(msgs)
+                } else {
+                    EventResult::Consumed
+                }
+            }
             Event::Key {
                 key: Key::Named(NamedKey::Enter),
                 pressed: true,
@@ -751,13 +1011,36 @@ impl Widget for SubmitInput {
         self.ti.selected_text()
     }
 
+    /// 命中区域 = 输入框 ∪ 提交钮: 提交钮不在文字输入框命中区内, 不并上则
+    /// `cursor_icon` 永远探测不到 (框架只在 hit_area 命中节点上查询光标)。
     fn hit_area(&self) -> Option<Rect> {
-        self.ti.hit_area()
+        let submit = crate::ui_kit::hit_rect(self.submit_rect.get());
+        match (self.ti.hit_area(), submit) {
+            (Some(a), Some(b)) => Some(union_rect(a, b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn reset_focus(&mut self) {
         self.ti.reset_focus();
     }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.submit_hover.get() || self.submit_pressed.get() {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
+    }
+}
+
+/// 两矩形并集 (含点命中并集; 用于输入框 + 内嵌提交钮的 hit_area)。
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    Rect::from_xywh(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// picker 值框 (SPEC-v1x-field-picker-ui): 提交 = `PickerSubmit` (值随信);
@@ -853,12 +1136,19 @@ fn sessions_card(bg: Color) -> impl Widget {
         bg,
         card_column()
             .child(card_title("工作台会话"))
-            .child(session_rows())
+            // N3 空态二显一 (SPEC-ui-empty-state): 零会话出 EmptyState, 有行出行集
+            .child(SwapWhen::new(
+                |app: &LogApp| !app.sessions.is_empty(),
+                session_rows(),
+                empty_sessions_state(),
+                EMPTY_SLOT_H,
+            ))
             .child(session_name_input())
             .child(format_btn(
+                Some(IconKind::Trash),
                 Text::new("删除".to_string())
                     .font_size(BODY_SIZE)
-                    .color(Color::WHITE),
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::DeleteSelectedSession,
             )),
     )
@@ -1003,6 +1293,31 @@ fn merge_tz_input() -> SubmitInput {
     )
 }
 
+/// 合并源动作行 (加源…/移除): 抽出为可测单点 —— 图标参与布局后的宽度守卫
+/// [`merge_actions_row_fits_card_width`] 直接量这一行。
+fn merge_actions_row() -> impl Widget {
+    Row::new()
+        .gap(8.0)
+        .cross_center()
+        .child(merge_action_btn(IconKind::Plus, "加源…", || {
+            Msg::PickMergeSource
+        }))
+        .child(merge_action_btn(IconKind::Trash, "移除", || {
+            Msg::RemoveSelectedMergeSource
+        }))
+}
+
+/// 合并源动作钮 (加源…/移除): 合并重建在途压淡禁点 (SPEC-ui-interaction-states
+/// A4) —— 可见反馈; AsyncJob 代次语义仍兜底拒旧轮。
+fn merge_action_btn(
+    icon: IconKind,
+    label_text: &str,
+    on_click: impl Fn() -> Msg + 'static,
+) -> Button {
+    format_btn(Some(icon), accent_label(label_text), on_click)
+        .bind_disabled(|app: &LogApp| app.merge_job_live)
+}
+
 /// 卡体 (壳见 [`card_shell`]): 标题「合并源」+ 源行 + 加源/移除 + 退出合并。
 /// 「退出合并/返回合并」label 随态 —— `Text::bind` 每帧取 (建树冻结铁律)。
 fn merge_menu_card(bg: Color) -> impl Widget {
@@ -1010,7 +1325,13 @@ fn merge_menu_card(bg: Color) -> impl Widget {
         bg,
         card_column()
             .child(card_title("合并源"))
-            .child(merge_source_rows())
+            // N5 空态二显一: 未加源出 EmptyState (指路「加源…」), 有源出行集
+            .child(SwapWhen::new(
+                |app: &LogApp| app.merge.as_ref().is_some_and(|m| !m.sources.is_empty()),
+                merge_source_rows(),
+                empty_merge_sources_state(),
+                EMPTY_SLOT_H,
+            ))
             .child(
                 Text::bind(merge_union_hint)
                     .font_size(BODY_SIZE)
@@ -1019,24 +1340,12 @@ fn merge_menu_card(bg: Color) -> impl Widget {
             .child(merge_time_edit())
             .child(merge_offset_input())
             .child(merge_tz_input())
-            .child(
-                Row::new()
-                    .gap(8.0)
-                    .cross_center()
-                    .child(format_btn(
-                        Text::new("加源…".to_string())
-                            .font_size(BODY_SIZE)
-                            .color(Color::WHITE),
-                        || Msg::PickMergeSource,
-                    ))
-                    .child(format_btn(
-                        Text::new("移除".to_string())
-                            .font_size(BODY_SIZE)
-                            .color(Color::WHITE),
-                        || Msg::RemoveSelectedMergeSource,
-                    )),
-            )
+            .child(merge_actions_row())
+            // 图标偏差记账 (spec 表列 退出合并=Logout/返回合并=Back): 框架
+            // `Button::icon` 是静态值、无 bind_icon, 随态文案配一枚固定图标
+            // 会在另一态读错语义 → 按「不硬凑」留纯文字。
             .child(format_btn(
+                None,
                 Text::bind(|app: &LogApp| {
                     if app.workspace == crate::Workspace::Merge {
                         "退出合并".to_string()
@@ -1045,7 +1354,7 @@ fn merge_menu_card(bg: Color) -> impl Widget {
                     }
                 })
                 .font_size(BODY_SIZE)
-                .color(Color::WHITE),
+                .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
                 || Msg::ToggleMergeWorkspace,
             )),
     )
@@ -1158,7 +1467,7 @@ const SHORTCUT_KEYS: [(&str, &str); 10] = [
     ("f", "跟随文件增长 (原始模式)"),
 ];
 
-/// 快捷键一览 —— 放设置卡而不是散在界面各处: 状态栏右下的 ⚙ 是「设置卡」的
+/// 快捷键一览 —— 放设置卡而不是散在界面各处: 状态栏右下的设置入口是「设置卡」的
 /// 唯一入口, 用户找说明会来这儿。
 ///
 /// **不再有「完整清单见 README」引导行** (2026-09-14 用户去掉): 商店版用户
@@ -1199,13 +1508,35 @@ fn feedback_row() -> impl Widget {
     ))
 }
 
-/// 主题切换下拉选择器。
+/// 主题分段控件高度。
 ///
-/// 自足组件：展开、弹层渲染、键盘导航、点外收起全部由 `Dropdown` 自管
-/// (danqing fb4939f 起弹层走框架弹层通道), 应用侧只留一个选中回调。
-/// 迁移前这里是「控件 + 一个 45 行的 Overlay 装配函数 + 3 个 Msg + 2 个状态
-/// 字段」, 与 danqing showcase 同一份样板。
-fn theme_dropdown() -> impl Widget {
+/// `SegmentedControl` 默认取 `theme.control_height()` (36) —— 与同页「显示级别侧栏」的
+/// `Switch` 轨道 (20px) 并排大小不协调 (2026-12-15 用户实机反馈)。取 30: 比开关略高
+/// 一档 (分段是带文字的主控件), 又留出足够内边距 —— 选中填充内缩 2px × 2 后高 26,
+/// 15px 字号上下各有呼吸空间 (24 试过太紧, 用户对照参考图否掉)。
+const THEME_SEGMENT_HEIGHT: f32 = 30.0;
+
+/// 主题切换分段控件 (SPEC-ui-theme-segmented A): 两段「浅色 / 深色」常显
+/// 并排, 点击或 `←/→` 直接切换 —— 沿用既有 `Msg::SelectTheme(usize)` 通路
+/// (索引 ↔ `AppTheme` ↔ config.toml `mode` 同源)。段文案/顺序取自
+/// `AppTheme::options()` (与 `index()` 同序), 不另抄一份。
+fn theme_selector() -> SegmentedControl {
+    let mut control = SegmentedControl::themed(&LightTheme).height(THEME_SEGMENT_HEIGHT);
+    for label in AppTheme::options() {
+        control = control.segment(label);
+    }
+    control
+        .bind(|app: &LogApp| app.theme.index())
+        // 构造态烘的是浅色 token —— 不挂主题绑定的话, 切主题后段底色 /
+        // 选中填充停在旧主题色 (旧控件时代同款坑)。
+        .bind_theme(|app: &LogApp| app.theme.theme())
+        .on_change(Msg::SelectTheme)
+}
+
+/// 主题行 (常规页): 标签 + 分段控件。`SegmentedControl` 无 `.width()` 设置器
+/// (SPEC Q2), 取自然宽 —— 宽度守卫 `theme_selector_fits_general_content_row`
+/// 钉住不溢出 `content_width()`。
+fn theme_row() -> impl Widget {
     Row::new()
         .gap(8.0)
         .cross_center()
@@ -1214,15 +1545,7 @@ fn theme_dropdown() -> impl Widget {
                 .font_size(BODY_SIZE)
                 .bind_color(|app: &LogApp| app.theme.theme().text_secondary()),
         )
-        .child(
-            Dropdown::new(AppTheme::options())
-                .width(120.0)
-                .bind_selected(|app: &LogApp| app.theme.index())
-                // `Dropdown::new` 内部硬编码 `LightTheme` (dropdown.rs) ——
-                // 构造态颜色同样是烘死的, 必须挂绑定才会跟着切主题走。
-                .bind_theme(|app: &LogApp| app.theme.theme())
-                .on_select(Msg::SelectTheme),
-        )
+        .child(theme_selector())
 }
 
 /// 版本行高 —— 只在**有更新提示**时占位, 无提示时返回 0。
@@ -1246,6 +1569,8 @@ struct VersionRow {
     /// 两者调用 —— 与旧 `btn_area` 同一款帧序约定)。
     status_x: std::cell::Cell<f32>,
     link_area: std::cell::Cell<Rect>,
+    /// link 的绝对区域缓存 (paint/event 写入; `hit_area` 无 area 参数可读)。
+    link_abs_area: std::cell::Cell<Rect>,
 }
 
 impl VersionRow {
@@ -1259,6 +1584,7 @@ impl VersionRow {
             text_secondary: Color::rgb(0.40, 0.40, 0.42),
             status_x: std::cell::Cell::new(0.0),
             link_area: std::cell::Cell::new(Rect::default()),
+            link_abs_area: std::cell::Cell::new(Rect::default()),
         }
     }
 
@@ -1286,6 +1612,10 @@ impl Widget for VersionRow {
             self.has_hint = true;
         } else {
             self.has_hint = false;
+            // 提示消失: 内嵌 link 的 hover/pressed 一并复位, 防重建时残留。
+            self.action_link.hovered = false;
+            self.action_link.pressed = false;
+            self.link_abs_area.set(Rect::default());
         }
     }
 
@@ -1312,6 +1642,7 @@ impl Widget for VersionRow {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.link_abs_area.set(self.link_abs(area));
         if !self.has_hint {
             return;
         }
@@ -1329,10 +1660,26 @@ impl Widget for VersionRow {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.link_abs_area.set(self.link_abs(area));
         if !self.has_hint {
             return EventResult::Ignored;
         }
         self.action_link.event(event, self.link_abs(area), msgs)
+    }
+
+    fn hit_area(&self) -> Option<Rect> {
+        if !self.has_hint {
+            return None;
+        }
+        crate::ui_kit::hit_rect(self.link_abs_area.get())
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.has_hint {
+            self.action_link.cursor_icon()
+        } else {
+            None
+        }
     }
 }
 
@@ -1349,8 +1696,12 @@ struct Link {
     /// 行内形: layout 取自然宽, hover/下划线随文字块。
     inline: bool,
     hovered: bool,
-    area: Rect,
+    /// pressed 锚点（左键按下 → release-inside 才发动作消息）。
+    pressed: bool,
+    /// 绝对区域 (paint/event 缓存; layout 只算尺寸, 不得写相对零点覆盖)。
+    area: std::cell::Cell<Rect>,
     hover_bg: Color,
+    pressed_bg: Color,
     accent: Color,
 }
 
@@ -1372,8 +1723,10 @@ impl Link {
             action: Box::new(action),
             inline,
             hovered: false,
-            area: Rect::default(),
+            pressed: false,
+            area: std::cell::Cell::new(Rect::default()),
             hover_bg: Color::TRANSPARENT,
+            pressed_bg: Color::TRANSPARENT,
             accent: Color::rgb(0.18, 0.35, 0.60),
         }
     }
@@ -1389,6 +1742,7 @@ impl Widget for Link {
         if let Some(app) = state.downcast_ref::<LogApp>() {
             let t = app.theme.theme();
             self.hover_bg = t.surface_variant();
+            self.pressed_bg = crate::ui_kit::pressed_over(self.hover_bg, &t);
             self.accent = t.accent();
         }
     }
@@ -1398,12 +1752,13 @@ impl Widget for Link {
         } else {
             constraints.max().width
         };
-        let size = constraints.constrain(Size::new(w, LINK_ROW_H));
-        self.area = Rect::new(Point::ZERO, size);
-        size
+        constraints.constrain(Size::new(w, LINK_ROW_H))
     }
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
-        if self.hovered {
+        self.area.set(area);
+        if self.pressed {
+            rects.push_rect(area, self.pressed_bg, 6.0);
+        } else if self.hovered {
             rects.push_rect(area, self.hover_bg, 6.0);
         }
         // 文本整行居中，下划线随行
@@ -1422,11 +1777,15 @@ impl Widget for Link {
         );
     }
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
-        self.area = area;
+        self.area.set(area);
         match event {
             Event::CursorMoved(p) => {
-                self.hovered = area.contains(*p);
-                if self.hovered {
+                let inside = area.contains(*p);
+                self.hovered = inside;
+                if !inside {
+                    self.pressed = false;
+                }
+                if inside {
                     EventResult::Consumed
                 } else {
                     EventResult::Ignored
@@ -1434,19 +1793,33 @@ impl Widget for Link {
             }
             Event::CursorLeft => {
                 self.hovered = false;
+                self.pressed = false;
                 EventResult::Ignored
             }
             Event::MouseInput {
+                button: MouseButton::Left,
                 pressed: true,
                 position,
                 ..
             } => {
                 if area.contains(*position) {
-                    msgs.push(Box::new((self.action)()));
+                    self.pressed = true;
                     EventResult::Consumed
                 } else {
                     EventResult::Ignored
                 }
+            }
+            Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position,
+                ..
+            } if self.pressed => {
+                self.pressed = false;
+                if area.contains(*position) {
+                    msgs.push(Box::new((self.action)()));
+                }
+                EventResult::Consumed
             }
             _ => EventResult::Ignored,
         }
@@ -1455,7 +1828,15 @@ impl Widget for Link {
         true
     }
     fn hit_area(&self) -> Option<Rect> {
-        Some(self.area)
+        crate::ui_kit::hit_rect(self.area.get())
+    }
+
+    fn cursor_icon(&self) -> Option<danqing::CursorIcon> {
+        if self.hovered || self.pressed {
+            Some(danqing::CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -1841,6 +2222,252 @@ mod tests {
         );
     }
 
+    /// SPEC-ui-theme-segmented 锁 1: 主题分段两段均可点/键盘切换, 恰产
+    /// `Msg::SelectTheme(0/1)`; 点当前已选段零消息 (沿既有 Msg 通路, 零新能力)。
+    #[test]
+    fn theme_selector_emits_select_theme_for_both_segments() {
+        // 隔离真实用户配置: 本测试假定浅色启动 (index 0), 不能受本机 config.toml 影响。
+        let cfg =
+            std::env::temp_dir().join(format!("danqing-log-theme-sel-{}.toml", std::process::id()));
+        let app = crate::LogApp::new_empty_at(Some(cfg)); // Light (index 0)
+        let mut sc = theme_selector();
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        assert!(size.width > 0.0 && size.height > 0.0, "分段须有真实几何");
+        let area = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+        let seg_center =
+            |i: usize| Point::new(size.width * (i as f32 + 0.5) / 2.0, size.height / 2.0);
+        let click = |sc: &mut SegmentedControl, i: usize, msgs: &mut MsgQueue| {
+            sc.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: seg_center(i),
+                },
+                area,
+                msgs,
+            );
+        };
+        let select_theme_msgs = |msgs: &MsgQueue| -> Vec<usize> {
+            msgs.iter()
+                .filter_map(|m| match m.downcast_ref::<Msg>() {
+                    Some(Msg::SelectTheme(i)) => Some(*i),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 点当前已选段 (浅色 = 0): 零消息
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 0, &mut msgs);
+        assert!(msgs.is_empty(), "点已选段不得产消息");
+        // 点「深色」(1): 恰一条 SelectTheme(1)
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 1, &mut msgs);
+        assert_eq!(
+            select_theme_msgs(&msgs),
+            vec![1],
+            "点「深色」须产 SelectTheme(1)"
+        );
+        // 点「浅色」(0): 恰一条 SelectTheme(0)
+        let mut msgs = MsgQueue::new();
+        click(&mut sc, 0, &mut msgs);
+        assert_eq!(
+            select_theme_msgs(&msgs),
+            vec![0],
+            "点「浅色」须产 SelectTheme(0)"
+        );
+        // 键盘 →/← 同款消息 (分段持焦后的导航路径)
+        let key = |k: Key| Event::Key {
+            key: k,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        let mut msgs = MsgQueue::new();
+        sc.event(&key(Key::Named(NamedKey::ArrowRight)), area, &mut msgs);
+        assert_eq!(select_theme_msgs(&msgs), vec![1], "→ 须切到「深色」");
+        let mut msgs = MsgQueue::new();
+        sc.event(&key(Key::Named(NamedKey::ArrowLeft)), area, &mut msgs);
+        assert_eq!(select_theme_msgs(&msgs), vec![0], "← 须切回「浅色」");
+    }
+
+    /// SPEC-ui-theme-segmented 锁 2: 选中段位置与配色每帧随 `LogApp.theme`
+    /// 流动 (`bind` + `bind_theme` 两件都挂)。构造态浅色 → sync 暗色: 选中
+    /// 填充落第二段且为暗色 accent、浅色 accent 零残留; 再切回浅色同理。
+    /// A/B: 漏 `bind` 选中错段 / 漏 `bind_theme` 旧色残留 → 精确红。
+    #[test]
+    fn theme_selector_active_and_colors_follow_app_theme() {
+        use danqing::theme::{DarkTheme, LightTheme};
+        let mut app = crate::LogApp::new_empty();
+        app.theme = AppTheme::Dark;
+        let mut sc = theme_selector(); // 构造态浅色
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        let area = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+
+        let find_fill = |rects: &RectBatch, c: Color| -> Option<Rect> {
+            let want = [
+                srgb_to_linear(c.r),
+                srgb_to_linear(c.g),
+                srgb_to_linear(c.b),
+            ];
+            rects
+                .instance_rects()
+                .into_iter()
+                .zip(rects.instance_colors())
+                .find(|(_, k)| {
+                    (k[0] - want[0]).abs() < 1e-3
+                        && (k[1] - want[1]).abs() < 1e-3
+                        && (k[2] - want[2]).abs() < 1e-3
+                })
+                .map(|(r, _)| r)
+        };
+
+        // 暗色: 选中填充 = 暗色 accent 且落第二段 (x 中心 > 半宽)
+        let mut rects = RectBatch::new();
+        sc.paint(area, &mut rects, &mut texts);
+        let dark_sel = find_fill(&rects, DarkTheme.accent()).expect("暗色下须画暗色 accent 选中段");
+        assert!(
+            dark_sel.origin.x + dark_sel.size.width / 2.0 > size.width / 2.0,
+            "暗色应选中第二段「深色」: {dark_sel:?} total_w={}",
+            size.width
+        );
+        assert!(
+            find_fill(&rects, LightTheme.accent()).is_none(),
+            "暗色下不得残留浅色 accent (bind_theme 没接通)"
+        );
+
+        // 切回浅色: 选中填充 = 浅色 accent 且落第一段, 暗色 accent 零残留
+        app.theme = AppTheme::Light;
+        sc.sync(&app);
+        let mut rects = RectBatch::new();
+        sc.paint(area, &mut rects, &mut texts);
+        let light_sel =
+            find_fill(&rects, LightTheme.accent()).expect("浅色下须画浅色 accent 选中段");
+        assert!(
+            light_sel.origin.x + light_sel.size.width / 2.0 < size.width / 2.0,
+            "浅色应选中第一段「浅色」: {light_sel:?} total_w={}",
+            size.width
+        );
+        assert!(
+            find_fill(&rects, DarkTheme.accent()).is_none(),
+            "切回浅色后不得残留暗色 accent"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 锁 3: 主题行自然宽不得超出内容宽 (控件无
+    /// `.width()`, 取自然宽的下界守卫); 常规页自然高仍 ≤ `PANEL_CONTENT_H`。
+    /// A/B: 控件撑宽超限 / 行高溢出 → 红。
+    #[test]
+    fn theme_selector_fits_general_content_row() {
+        let w = content_width();
+        let mut texts = TextBatch::default();
+        let mut row = theme_row();
+        let natural = row.layout(
+            Constraints::loose(Size::new(10_000.0, 10_000.0)),
+            &mut texts,
+        );
+        assert!(
+            natural.width <= w,
+            "主题行自然宽 {} 超出 content_width {w}",
+            natural.width
+        );
+        let mut general = general_content();
+        let h = natural_height(
+            &mut general,
+            Constraints::loose(Size::new(w, 10_000.0)),
+            &mut texts,
+        );
+        assert!(
+            h <= PANEL_CONTENT_H,
+            "常规页自然高 {h} 超出 PANEL_CONTENT_H {PANEL_CONTENT_H}"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 验收补锁: 主题分段高钉死 30、选中填充高 26 ——
+    /// 验收定稿尺寸 (36 太大 / 24 太紧 → 对照参考图定 30, 选中填充 26 与侧栏开关
+    /// 轨道 20 比例协调)。框架 `Switch::TRACK_HEIGHT` 是私有常量, 本锁无法直接
+    /// 断言与它的关系, 故只钉产品侧 literal 尺寸; 若框架开关轨道改高, 需人工复核
+    /// 此常量是否仍协调。
+    /// A/B: 去掉 `.height(THEME_SEGMENT_HEIGHT)` → 默认 36 精确红。
+    #[test]
+    fn theme_selector_height_is_pinned_to_30() {
+        use danqing::theme::LightTheme;
+        // 隔离真实用户配置: 本测试检查浅色构造态, 不能受本机 config.toml 影响。
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-theme-height-{}.toml",
+            std::process::id()
+        ));
+        let app = crate::LogApp::new_empty_at(Some(cfg));
+        let mut sc = theme_selector();
+        sc.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = sc.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
+        assert_eq!(
+            size.height, THEME_SEGMENT_HEIGHT,
+            "主题分段高须钉在验收定稿 30 (36 太大 / 24 太紧)"
+        );
+
+        // 选中填充: 内缩 2px × 2 后高 26 —— 15px 字号上下有呼吸空间。
+        let mut rects = RectBatch::new();
+        sc.paint(
+            Rect::from_xywh(0.0, 0.0, size.width, size.height),
+            &mut rects,
+            &mut texts,
+        );
+        let accent = LightTheme.accent();
+        let want = [
+            srgb_to_linear(accent.r),
+            srgb_to_linear(accent.g),
+            srgb_to_linear(accent.b),
+        ];
+        let fill = rects
+            .instance_rects()
+            .into_iter()
+            .zip(rects.instance_colors())
+            .find(|(_, k)| {
+                (k[0] - want[0]).abs() < 1e-3
+                    && (k[1] - want[1]).abs() < 1e-3
+                    && (k[2] - want[2]).abs() < 1e-3
+            })
+            .map(|(r, _)| r)
+            .expect("浅色下须画 accent 选中填充");
+        assert_eq!(
+            fill.size.height, 26.0,
+            "选中填充高须为 26 (分段高 30 内缩 2px×2)"
+        );
+    }
+
+    /// SPEC-ui-theme-segmented 锁 4: 换控件不动配置格式 —— 既有
+    /// `Msg::SelectTheme(1/0)` 落盘仍写 `mode = "dark"/"light"`。
+    #[test]
+    fn select_theme_msg_still_persists_config_mode_format() {
+        use danqing::App as _;
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-theme-persist-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+        app.update(Msg::SelectTheme(1));
+        let text = std::fs::read_to_string(&cfg).expect("SelectTheme(1) 须落盘 config.toml");
+        assert!(
+            text.contains("mode = \"dark\""),
+            "select 深色后 config 值格式须仍为 mode = \"dark\": {text}"
+        );
+        app.update(Msg::SelectTheme(0));
+        let text = std::fs::read_to_string(&cfg).expect("SelectTheme(0) 须落盘 config.toml");
+        assert!(
+            text.contains("mode = \"light\""),
+            "select 浅色后 config 值格式须仍为 mode = \"light\": {text}"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
     /// 腿 A 接线锁: 「关于」页签角标随更新提示两态显隐 (SPEC-update-hint-ui)。
     ///
     /// 真画整卡 —— 绑定调用点在锁内 (helper 层锁不住「写死 false」)。
@@ -1936,15 +2563,21 @@ mod tests {
         let size = row.layout(Constraints::loose(Size::new(400.0, 60.0)), &mut texts);
         let link = row.link_abs(Rect::new(Point::ZERO, size));
         let mut msgs: MsgQueue = Vec::new();
-        let click = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point::new(
-                link.origin.x + link.size.width / 2.0,
-                link.origin.y + link.size.height / 2.0,
-            ),
-        };
-        let _ = row.event(&click, Rect::new(Point::ZERO, size), &mut msgs);
+        let p = Point::new(
+            link.origin.x + link.size.width / 2.0,
+            link.origin.y + link.size.height / 2.0,
+        );
+        for pressed in [true, false] {
+            let _ = row.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                Rect::new(Point::ZERO, size),
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::PerformUpdateAction))),
@@ -1960,13 +2593,20 @@ mod tests {
         let mut texts = TextBatch::default();
         let size = link.layout(Constraints::loose(Size::new(300.0, 32.0)), &mut texts);
         let mut msgs: MsgQueue = Vec::new();
-        let click = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point::new(size.width / 2.0, size.height / 2.0),
-        };
-        let r = link.event(&click, Rect::new(Point::ZERO, size), &mut msgs);
-        assert!(matches!(r, EventResult::Consumed));
+        let p = Point::new(size.width / 2.0, size.height / 2.0);
+        let mut last = EventResult::Ignored;
+        for pressed in [true, false] {
+            last = link.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                Rect::new(Point::ZERO, size),
+                &mut msgs,
+            );
+        }
+        assert!(matches!(last, EventResult::Consumed));
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -2216,15 +2856,17 @@ mod tests {
         input.ti.set_text("ER2");
         let r = input.submit_rect.get();
         let mut msgs = MsgQueue::new();
-        input.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
-            },
-            area,
-            &mut msgs,
-        );
+        for pressed in [true, false] {
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
+                },
+                area,
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -2328,15 +2970,17 @@ mod tests {
         input.ti.set_text("排障B");
         let r = input.submit_rect.get();
         let mut msgs = MsgQueue::new();
-        input.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
-            },
-            area,
-            &mut msgs,
-        );
+        for pressed in [true, false] {
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: Point::new(r.origin.x + r.size.width / 2.0, 16.0),
+                },
+                area,
+                &mut msgs,
+            );
+        }
         assert!(
             msgs.iter().any(|m| matches!(
                 m.downcast_ref::<Msg>(),
@@ -2391,6 +3035,99 @@ mod tests {
                 .height,
             1.0 * crate::pick_list::ROW_H,
             "行数跟随本路径会话"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    /// 空态接线锁 (SPEC-ui-empty-state N3/N5): `SwapWhen` 谓词与行集互补 ——
+    /// 零会话显空态侧 / 有会话显行集侧 / 未加源显空态侧 (合并「有源」侧的谓词
+    /// 是 `merge_source_rows` 空集判据的逐字镜像, 由 is_some_and 单行承担)。
+    /// 外加空态真画一遍 (直方图消失教训: 没画过的组件测试看不见)。
+    /// A/B: 摘/翻任一谓词即红。
+    #[test]
+    fn popover_empty_states_show_on_empty_lists() {
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-empty-{}.toml",
+            std::process::id()
+        ));
+        let mut app = LogApp::new_empty_at(Some(cfg.clone()));
+
+        let mut swap = SwapWhen::new(
+            |a: &LogApp| !a.sessions.is_empty(),
+            session_rows(),
+            empty_sessions_state(),
+            EMPTY_SLOT_H,
+        );
+        swap.sync(&app);
+        assert!(!swap.show_a, "零会话应显空态侧");
+        app.sessions.push(danqing_log::columns::SessionEntry {
+            path: "p".into(),
+            name: "x".into(),
+            filter: String::new(),
+            search: String::new(),
+            config: danqing_log::columns::ColumnConfig::default(),
+            expands: Vec::new(),
+            merge: None,
+            updated: 1,
+        });
+        swap.sync(&app);
+        assert!(swap.show_a, "有会话应显行集侧");
+
+        let mut mswap = SwapWhen::new(
+            |a: &LogApp| a.merge.as_ref().is_some_and(|m| !m.sources.is_empty()),
+            merge_source_rows(),
+            empty_merge_sources_state(),
+            EMPTY_SLOT_H,
+        );
+        mswap.sync(&app);
+        assert!(!mswap.show_a, "未加源应显空态侧");
+
+        // 空态真画一遍 (标题/说明字形须产出)
+        let mut es = empty_sessions_state();
+        es.sync(&app);
+        let mut texts = TextBatch::new();
+        let size = es.layout(Constraints::loose(Size::new(400.0, 400.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        es.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts.glyph_clips().count() >= 8,
+            "「暂无会话」+ 说明须真画出字形"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    /// 空态槽位回归锁 (2026-12-15 实机缺陷, N3/N5): `EmptyState::layout` 是
+    /// **填充语义** (返回约束上限, 内容 paint 期居中) —— 空态侧不给定高槽位,
+    /// 卡会被撑成约束高, 名字框/删除钮/加源行/时间参数等兄弟件全被推出卡外
+    /// (实机截图: 两张卡只剩空态孤悬中央)。A/B: 摘槽位钳制即红。
+    #[test]
+    fn empty_state_slot_does_not_inflate_card() {
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-slot-{}.toml",
+            std::process::id()
+        ));
+        let app = LogApp::new_empty_at(Some(cfg.clone()));
+        let mut texts = TextBatch::new();
+
+        // 零会话 → 会话卡走空态侧: 卡高须仍按内容走 (含名字框/删除钮), 不撑满
+        let mut card = sessions_card(Color::rgb(0.1, 0.1, 0.1));
+        card.sync(&app);
+        let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 900.0)), &mut texts);
+        assert!(
+            size.height <= 450.0,
+            "零会话卡高 {} = 空态把列撑满, 兄弟件被推出卡外 (空态侧须定高槽位)",
+            size.height
+        );
+
+        // 未加源 → 合并卡走空态侧: 同判据 (约束上限 900 不许拿满)
+        let mut mcard = merge_menu_card(Color::rgb(0.1, 0.1, 0.1));
+        mcard.sync(&app);
+        let msize = mcard.layout(Constraints::loose(Size::new(CARD_WIDTH, 900.0)), &mut texts);
+        assert!(
+            msize.height <= 750.0,
+            "未加源合并卡高 {} = 空态把列撑满 (含时间参数/动作行在内应 ~550)",
+            msize.height
         );
         std::fs::remove_file(&cfg).ok();
     }
@@ -2474,6 +3211,434 @@ mod tests {
             w <= content_width(),
             "步进钮排自然宽 {w} > 卡片内容宽 {}: Row 不换行不裁剪, 会画出卡片右边界",
             content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫: 许可页两钮 (激活/获取付费层) 连图标后收在卡
+    /// 内容宽内 —— `Button::icon` 使每钮增宽 ≈ icon_size + spacing_xs。
+    #[test]
+    fn license_buttons_row_fits_card_width() {
+        let mut texts = TextBatch::default();
+        let mut row = license_buttons_row();
+        let w = row
+            .layout(Constraints::loose(Size::new(10_000.0, 100.0)), &mut texts)
+            .width;
+        assert!(
+            w <= content_width(),
+            "许可钮行自然宽 {w} > 卡片内容宽 {}: 图标加宽后顶穿卡右缘, 需收 padding",
+            content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫: 合并源动作行 (加源…/移除) 连图标后收在卡内容宽内。
+    #[test]
+    fn merge_actions_row_fits_card_width() {
+        let mut texts = TextBatch::default();
+        let mut row = merge_actions_row();
+        let w = row
+            .layout(Constraints::loose(Size::new(10_000.0, 100.0)), &mut texts)
+            .width;
+        assert!(
+            w <= content_width(),
+            "合并动作行自然宽 {w} > 卡片内容宽 {}: 图标加宽后顶穿卡右缘, 需收 padding",
+            content_width()
+        );
+    }
+
+    /// icon-adoption 布局守卫 (粗溢出): 四页签 + 矢量图标后, 卡上**墨迹起点**
+    /// 不越内容右缘。
+    ///
+    /// 局限如实记: `Tabs::layout` 撑满约束 (量不到自然宽)、页签几何字段私有、
+    /// `glyph_clips` 的 cmax 是无裁剪哨兵 —— 产品层拿不到页签墨迹右端。本条只
+    /// 抓「页签被图标推得整体越界」的粗溢出; 精观感 (页签内距/间隙贴边) 归
+    /// 人工验收 K1。图标宽度契约本身由框架锁 `vector_icon_grows_title_width`。
+    #[test]
+    fn settings_card_glyphs_start_within_content_width() {
+        let mut card = settings_card(AppTheme::Light);
+        let app = crate::LogApp::new_empty();
+        card.sync(&app);
+        let mut texts = TextBatch::default();
+        let mut rects = RectBatch::new();
+        let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 600.0)), &mut texts);
+        card.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        let content_right = (CARD_WIDTH - content_width()) / 2.0 + content_width();
+        let mut max_start = 0.0_f32;
+        for (pos, _cmin, _cmax) in texts.glyph_clips() {
+            max_start = max_start.max(pos[0]);
+        }
+        assert!(
+            max_start <= content_right,
+            "卡上墨迹起点 {max_start} 越过内容右界 {content_right} —— 页签/内容溢出"
+        );
+    }
+
+    /// icon-adoption 接线锁: accent 底标签色走 `Theme::on_accent`。
+    /// 切到许可页再画 (许可面板不活跃时不在树上)。暗色卡上**不应再出现纯白
+    /// 文字** —— 旧硬编码白字全退场 (A/B: 任一处改回 `Color::WHITE` 即红);
+    /// 浅色主题 `on_accent` = 白, 许可页应仍有白字 (0 = 绑定没接通)。
+    #[test]
+    fn accent_labels_use_on_accent_ink() {
+        fn white_text_count(theme: AppTheme) -> usize {
+            let mut card = settings_card(theme);
+            let mut app = crate::LogApp::new_empty();
+            app.theme = theme;
+            app.settings_tab = LICENSE_TAB_INDEX;
+            card.sync(&app);
+            let mut texts = TextBatch::default();
+            let mut rects = RectBatch::new();
+            let size = card.layout(Constraints::loose(Size::new(CARD_WIDTH, 600.0)), &mut texts);
+            card.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+            texts
+                .instance_colors()
+                .iter()
+                .filter(|c| {
+                    (c.r - 1.0).abs() < 1e-3 && (c.g - 1.0).abs() < 1e-3 && (c.b - 1.0).abs() < 1e-3
+                })
+                .count()
+        }
+        assert_eq!(
+            white_text_count(AppTheme::Dark),
+            0,
+            "暗色主题下不该再有纯白 accent 前景 —— 标签没走 on_accent"
+        );
+        assert!(
+            white_text_count(AppTheme::Light) > 0,
+            "浅色主题 on_accent = 白, 许可页应存在白字 —— 0 说明绑定没接通"
+        );
+    }
+
+    // ---- interaction-states (SPEC-ui-interaction-states A1–A4) ----
+
+    /// A1 接线锁: 购买在途 = 框架加载脉冲 (`is_loading`), 平时非常态。
+    /// A/B: 摘 `purchase_btn` 的 `bind_loading` 即红。
+    #[test]
+    fn purchase_button_shows_loading_while_purchase_in_flight() {
+        let mut btn = purchase_btn(|| Msg::PurchasePaidLayer);
+        let mut app = crate::LogApp::new_empty();
+        btn.sync(&app);
+        assert!(!btn.is_loading(), "平时不该是加载态");
+        app.purchase_in_flight = true;
+        btn.sync(&app);
+        assert!(btn.is_loading(), "购买在途必须进加载态 (脉冲 + 隐字隐图标)");
+    }
+
+    /// A2 接线锁: 购买在途 激活/去激活 压淡禁点; 平时可点 (许可操作互斥)。
+    /// A/B: 摘任一 `bind_disabled` 即红。
+    #[test]
+    fn license_actions_disabled_while_purchase_in_flight() {
+        let mut activate = activate_btn();
+        let mut deactivate = deactivate_btn();
+        let mut app = crate::LogApp::new_empty();
+        activate.sync(&app);
+        deactivate.sync(&app);
+        assert!(
+            !activate.is_disabled() && !deactivate.is_disabled(),
+            "平时两钮都可点"
+        );
+        app.purchase_in_flight = true;
+        activate.sync(&app);
+        deactivate.sync(&app);
+        assert!(activate.is_disabled(), "购买在途「激活」应压淡禁点");
+        assert!(deactivate.is_disabled(), "购买在途「去激活」应压淡禁点");
+    }
+
+    /// A3 接线锁: 导出在途格式三钮压淡禁点。在途确定性构造 = `ExportJob::launch`
+    /// 同步置 running、只在 poll/invalidate 复位 —— **不 poll** 即在途, 不赌 worker
+    /// 线程竞态。A/B: 摘 `bind_disabled` 即红。
+    #[test]
+    fn export_format_buttons_disabled_while_export_running() {
+        use danqing_log::export::{ExportFormat, ExportSet};
+        use danqing_log::logfile::LogFile;
+        use std::sync::Arc;
+        let src = std::env::temp_dir().join(format!(
+            "danqing-log-is-export-src-{}.log",
+            std::process::id()
+        ));
+        let dest = std::env::temp_dir().join(format!(
+            "danqing-log-is-export-dest-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&src, b"a\nb\n").unwrap();
+        let file = Arc::new(LogFile::open(&src).unwrap());
+        let mut app = crate::LogApp::new_empty();
+        assert!(
+            app.export_job
+                .launch(file, ExportSet::all(2), ExportFormat::Raw, dest.clone())
+        );
+        let mut raw = export_format_btn(ExportPick::Raw, "原始行");
+        let mut pretty = export_format_btn(ExportPick::Pretty, "JSON 美化");
+        let mut csv = export_format_btn(ExportPick::Csv, "CSV");
+        for b in [&mut raw, &mut pretty, &mut csv] {
+            b.sync(&app);
+        }
+        assert!(
+            raw.is_disabled() && pretty.is_disabled() && csv.is_disabled(),
+            "导出在途格式三钮应压淡禁点"
+        );
+        app.export_job.invalidate();
+        raw.sync(&app);
+        assert!(!raw.is_disabled(), "导出收起后回可点");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// A4 接线锁: 合并重建在途 加源/移除 压淡禁点 (可见反馈; 代次语义仍兜底)。
+    /// A/B: 摘 `bind_disabled` 即红。
+    #[test]
+    fn merge_actions_disabled_while_merge_job_live() {
+        let mut add = merge_action_btn(IconKind::Plus, "加源…", || Msg::PickMergeSource);
+        let mut remove =
+            merge_action_btn(IconKind::Trash, "移除", || Msg::RemoveSelectedMergeSource);
+        let mut app = crate::LogApp::new_empty();
+        add.sync(&app);
+        remove.sync(&app);
+        assert!(!add.is_disabled() && !remove.is_disabled(), "平时两钮可点");
+        app.merge_job_live = true;
+        add.sync(&app);
+        remove.sync(&app);
+        assert!(
+            add.is_disabled() && remove.is_disabled(),
+            "合并重建在途应压淡禁点"
+        );
+    }
+
+    /// 收起对齐锁 (跨模块契约): 状态源复位 → loading/disabled 全收, 不得卡死
+    /// (loading 早退/滞留都会让用户读作「按钮坏了」)。
+    #[test]
+    fn loading_and_disabled_clear_with_state() {
+        let mut purchase = purchase_btn(|| Msg::PurchasePaidLayer);
+        let mut activate = activate_btn();
+        let mut app = crate::LogApp::new_empty();
+        app.purchase_in_flight = true;
+        purchase.sync(&app);
+        activate.sync(&app);
+        assert!(purchase.is_loading() && activate.is_disabled());
+        app.purchase_in_flight = false;
+        purchase.sync(&app);
+        activate.sync(&app);
+        assert!(
+            !purchase.is_loading(),
+            "购买收起后加载必收 (滞留 = 按钮永久脉冲)"
+        );
+        assert!(!activate.is_disabled(), "购买收起后禁用必收");
+    }
+
+    // ---- visual-depth (SPEC-ui-visual-depth A1–A3) ----
+
+    /// 期望软阴影层 (由外到内 8 层), 与 `RectBatch::push_soft_shadow` 公式逐项
+    /// 同源: `t = (8-i)/9`, `spread = blur*t`, `rect = area.inset(-spread).translate(offset)`,
+    /// `alpha = color.a * (1-t) * (2/8)`, 圆角 = `radius + spread`。返回
+    /// (矩形, 圆角, [linear 色, alpha])。
+    fn expected_shadow_layers(area: Rect, radius: f32, s: Shadow) -> Vec<(Rect, f32, [f32; 4])> {
+        let n = 8.0_f32;
+        (0..8)
+            .map(|i| {
+                let t = (n - i as f32) / (n + 1.0);
+                let spread = s.blur_radius * t;
+                let alpha = s.color.a * (1.0 - t) * (2.0 / n);
+                (
+                    area.inset(-spread).translate(s.offset.x, s.offset.y),
+                    radius + spread,
+                    [
+                        danqing::srgb_to_linear(s.color.r),
+                        danqing::srgb_to_linear(s.color.g),
+                        danqing::srgb_to_linear(s.color.b),
+                        alpha,
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// 卡壳一画的实例账目 (几何/圆角/色三表 + 卡矩形)。
+    struct PaintedCard {
+        area: Rect,
+        rects: Vec<Rect>,
+        radii: Vec<[f32; 4]>,
+        colors: Vec<[f32; 4]>,
+    }
+
+    /// 画一个卡壳最小实例, 返回实例账目。
+    fn painted_card(w: &mut impl Widget) -> PaintedCard {
+        let mut texts = TextBatch::default();
+        let mut rects = RectBatch::new();
+        let sz = w.layout(
+            Constraints::loose(Size::new(10_000.0, 10_000.0)),
+            &mut texts,
+        );
+        let area = Rect::new(Point::ZERO, sz);
+        w.paint(area, &mut rects, &mut texts);
+        PaintedCard {
+            area,
+            rects: rects.instance_rects(),
+            radii: rects.instance_radii(),
+            colors: rects.instance_colors(),
+        }
+    }
+
+    fn minimal_body() -> Text {
+        Text::new("x".to_string()).font_size(BODY_SIZE)
+    }
+
+    /// 逐层对拍 (几何/圆角/色 1e-3 容差): 实得 8 层 == token 公式期望。
+    fn assert_shadow_layers(
+        what: &str,
+        area: Rect,
+        radius: f32,
+        s: Shadow,
+        rs: &[Rect],
+        radii: &[[f32; 4]],
+        colors: &[[f32; 4]],
+    ) {
+        let exp = expected_shadow_layers(area, radius, s);
+        for (i, (want_rect, want_r, want_c)) in exp.iter().enumerate() {
+            let got = rs[i];
+            assert!(
+                (got.origin.x - want_rect.origin.x).abs() < 1e-3
+                    && (got.origin.y - want_rect.origin.y).abs() < 1e-3
+                    && (got.size.width - want_rect.size.width).abs() < 1e-3
+                    && (got.size.height - want_rect.size.height).abs() < 1e-3,
+                "{what} 第 {i} 层阴影几何不符: 得 {got:?}, 期望 {want_rect:?}"
+            );
+            assert!(
+                (radii[i][0] - want_r).abs() < 1e-3,
+                "{what} 第 {i} 层阴影圆角不符: 得 {}, 期望 {want_r}",
+                radii[i][0]
+            );
+            for (k, (g, wv)) in colors[i].iter().zip(want_c.iter()).enumerate() {
+                assert!(
+                    (g - wv).abs() < 1e-3,
+                    "{what} 第 {i} 层阴影色[{k}]不符: 得 {g}, 期望 {wv}"
+                );
+            }
+        }
+    }
+
+    /// A 接线锁: 卡壳软阴影 8 层在卡底**之前** (顺序 + 计数), 几何走
+    /// `shadow_md` token 公式 (零硬编码)。A/B: 摘 `push_soft_shadow` 精确红。
+    #[test]
+    fn card_shell_paints_soft_shadow_beneath_background() {
+        let app = crate::LogApp::new_empty();
+        let mut card = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        assert!(
+            rs.len() >= 9,
+            "8 层阴影 + 卡底至少 9 实例, 实得 {}",
+            rs.len()
+        );
+        let s = app.theme.theme().shadow_md();
+        assert_shadow_layers("card_shell", area, CARD_RADIUS, s, &rs, &radii, &colors);
+        // 卡底 (第 8 实例) 必须在全部阴影层之后, 且是 background() 实色
+        // (遮叠顺序反了阴影会盖住卡面)。
+        let bg = app.theme.theme().background();
+        let bg_c = [
+            danqing::srgb_to_linear(bg.r),
+            danqing::srgb_to_linear(bg.g),
+            danqing::srgb_to_linear(bg.b),
+            bg.a,
+        ];
+        assert!(
+            colors[8]
+                .iter()
+                .zip(bg_c.iter())
+                .all(|(g, w)| (g - w).abs() < 1e-3),
+            "卡底应在第 8 实例 (阴影之后) 且色 = background(); 得 {:?}",
+            colors[8]
+        );
+    }
+
+    /// token 接线锁: 阴影参数全来自 `Theme::shadow_*` —— 换任何自定色值/半径
+    /// 即红 (期望值直接取 token, 不抄常数)。
+    #[test]
+    fn card_shadow_params_come_from_theme_token() {
+        let app = crate::LogApp::new_empty();
+        let mut card = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        // 明暗两主题逐一验 (token 同源委托, 但取值路径必须都走 theme)。
+        for theme in [
+            crate::config::AppTheme::Light,
+            crate::config::AppTheme::Dark,
+        ] {
+            let mut a = crate::LogApp::new_empty();
+            a.theme = theme;
+            let mut c = card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+            c.sync(&a);
+            let PaintedCard {
+                area: ar,
+                rects: rr,
+                radii: ri,
+                colors: co,
+            } = painted_card(&mut c);
+            let s = a.theme.theme().shadow_md();
+            assert_shadow_layers("card_shell(token)", ar, CARD_RADIUS, s, &rr, &ri, &co);
+        }
+        // 首轮产物也对拍 (防循环变量遮蔽写错)。
+        let s = app.theme.theme().shadow_md();
+        assert_shadow_layers(
+            "card_shell(token-2)",
+            area,
+            CARD_RADIUS,
+            s,
+            &rs,
+            &radii,
+            &colors,
+        );
+    }
+
+    /// 层次分配锁: 模态大卡 (设置卡/升级提示) 投影 = `shadow_lg` 档
+    /// (blur 28), 不是浮卡的 `shadow_md` (16)。A/B: 摘档位区分即红。
+    #[test]
+    fn modal_cards_use_lg_elevation() {
+        let app = crate::LogApp::new_empty();
+        let lg = app.theme.theme().shadow_lg();
+        let md = app.theme.theme().shadow_md();
+        // 单点: modal_card_shell 本体
+        let mut card = modal_card_shell(Color::rgb(0.2, 0.2, 0.2), minimal_body());
+        card.sync(&app);
+        let PaintedCard {
+            area,
+            rects: rs,
+            radii,
+            colors,
+        } = painted_card(&mut card);
+        assert_shadow_layers(
+            "modal_card_shell",
+            area,
+            CARD_RADIUS,
+            lg,
+            &rs,
+            &radii,
+            &colors,
+        );
+        // 消费点: 设置卡本体同样 lg 档
+        let mut settings = settings_card(crate::config::AppTheme::Dark);
+        settings.sync(&app);
+        let PaintedCard {
+            area: a2,
+            rects: r2,
+            radii: i2,
+            colors: c2,
+        } = painted_card(&mut settings);
+        assert_shadow_layers("settings_card", a2, CARD_RADIUS, lg, &r2, &i2, &c2);
+        // 反证: md 档的最外层外扩与 lg 不同 (16*8/9 ≈ 14.2 vs 28*8/9 ≈ 24.9)
+        let md_spread = md.blur_radius * 8.0 / 9.0;
+        let lg_spread = lg.blur_radius * 8.0 / 9.0;
+        let got_spread = (rs[0].size.width - area.size.width) / 2.0;
+        assert!(
+            (got_spread - lg_spread).abs() < 1e-3 && (got_spread - md_spread).abs() > 1.0,
+            "大卡最外层外扩 {got_spread} 应 = lg {lg_spread} 而非 md {md_spread}"
         );
     }
 
@@ -2573,5 +3738,272 @@ mod tests {
             "代表性行内容宽 {w} > 卡片内容宽 {}: 常量漂移了 (同源守卫)",
             content_width()
         );
+    }
+
+    // ---- loglens-adoption T6: SubmitInput / Link pressed + Pointer + release ----
+
+    fn lin(c: Color) -> [f32; 4] {
+        [
+            srgb_to_linear(c.r),
+            srgb_to_linear(c.g),
+            srgb_to_linear(c.b),
+            c.a,
+        ]
+    }
+
+    #[test]
+    fn submit_input_pressed_color_pointer_and_release_only() {
+        use danqing::widget::Widget;
+        let cfg = std::env::temp_dir().join(format!(
+            "danqing-log-settings-t6-submit-{}.toml",
+            std::process::id()
+        ));
+        let mut input = picker_input();
+        let app = LogApp::new_empty_at(Some(cfg.clone()));
+        input.sync(&app);
+        input.ti.set_text("ER3");
+        let area = Rect::from_xywh(0.0, 0.0, 320.0, 32.0);
+        let mut texts = TextBatch::new();
+        let size = input.layout(Constraints::loose(Size::new(320.0, 32.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        let r = input.submit_rect.get();
+        let p = Point::new(r.origin.x + r.size.width / 2.0, 16.0);
+        let hit = input.hit_area().expect("渲染后应有 hit_area");
+        assert!(hit.contains(p), "hit_area 应并入提交钮 (框架手型探测前提)");
+        assert!(
+            hit.contains(Point::new(10.0, 16.0)),
+            "hit_area 应覆盖文字输入框"
+        );
+        let mut msgs = MsgQueue::new();
+
+        // hover → Pointer + hover 色
+        input.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert!(input.submit_hover.get());
+        assert_eq!(input.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(input.submit_accent)),
+            "hover 提交钮应画 accent 色"
+        );
+
+        // press → 不发消息 + pressed 色
+        assert_eq!(
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下当帧不提交");
+        assert!(input.submit_pressed.get());
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        input.paint(Rect::new(Point::ZERO, size), &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(input.submit_pressed_color)),
+            "pressed 提交钮应画 accent 压一档色"
+        );
+
+        // release-inside → 提交
+        assert_eq!(
+            input.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::PickerSubmit(v)) if v == "ER3"
+            )),
+            "release-inside 提交带出框内值"
+        );
+        assert!(!input.submit_pressed.get());
+
+        // 按下后拖出 → 清 pressed、抬起不提交
+        msgs.clear();
+        input.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        input.event(&Event::CursorMoved(Point::new(2.0, 2.0)), area, &mut msgs);
+        assert!(!input.submit_pressed.get(), "拖出应清 pressed");
+        input.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: Point::new(2.0, 2.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "拖出抬起不提交");
+        input.event(&Event::CursorLeft, area, &mut msgs);
+        assert!(!input.submit_hover.get());
+        assert_eq!(input.cursor_icon(), None);
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    #[test]
+    fn link_pressed_backdrop_pointer_and_release_only() {
+        let mut link = Link::new("问题反馈", "https://example.invalid/y");
+        let mut texts = TextBatch::default();
+        let size = link.layout(Constraints::loose(Size::new(300.0, 32.0)), &mut texts);
+        let area = Rect::new(Point::ZERO, size);
+        // sync 一次以拿到主题派生色（构造值仅占位）
+        let app = crate::LogApp::new_empty();
+        link.sync(&app);
+        let p = Point::new(size.width / 2.0, size.height / 2.0);
+        let mut msgs: MsgQueue = Vec::new();
+
+        link.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert!(link.hovered);
+        assert_eq!(link.cursor_icon(), Some(danqing::CursorIcon::Pointer));
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        link.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(link.hover_bg)),
+            "Link hover 应画 hover_bg"
+        );
+
+        assert_eq!(
+            link.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下当帧不发 OpenUrl");
+        assert!(link.pressed);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::default();
+        link.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects.instance_colors().contains(&lin(link.pressed_bg)),
+            "Link pressed 应画 pressed_bg"
+        );
+        assert!(!rects.instance_colors().contains(&lin(link.hover_bg)));
+
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::OpenUrl(u)) if u == "https://example.invalid/y"
+            )),
+            "release-inside 发 OpenUrl"
+        );
+        assert!(!link.pressed);
+
+        // 按下后拖出 → 清 pressed、抬起不发
+        msgs.clear();
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        link.event(&Event::CursorLeft, area, &mut msgs);
+        assert!(!link.pressed);
+        assert!(!link.hovered);
+        assert_eq!(link.cursor_icon(), None);
+        link.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "离窗后抬起不发 OpenUrl");
+
+        // 绝对区域缓存: layout 后 hit_area 不得被重置为布局零点; paint 写绝对区
+        let offset_area = Rect::from_xywh(40.0, 24.0, size.width, size.height);
+        let mut layout_texts = TextBatch::default();
+        link.layout(
+            Constraints::loose(Size::new(300.0, 32.0)),
+            &mut layout_texts,
+        );
+        let mut rects = RectBatch::new();
+        let mut paint_texts = TextBatch::default();
+        link.paint(offset_area, &mut rects, &mut paint_texts);
+        assert_eq!(link.hit_area(), Some(offset_area), "hit_area 应为绝对区域");
+    }
+
+    #[test]
+    fn version_row_forwards_inline_link_hit_area_and_pointer() {
+        let mut row = VersionRow::new();
+        row.has_hint = true;
+        row.hint_status = "有新版本".to_string();
+        let area = Rect::from_xywh(0.0, 0.0, 300.0, VERSION_ROW_H);
+        let mut layout_texts = TextBatch::default();
+        row.layout(
+            Constraints::loose(Size::new(300.0, VERSION_ROW_H)),
+            &mut layout_texts,
+        );
+        let mut rects = RectBatch::new();
+        let mut paint_texts = TextBatch::default();
+        row.paint(area, &mut rects, &mut paint_texts);
+        let hit = row
+            .hit_area()
+            .expect("has_hint 时 VersionRow 应转发内嵌 Link 的 hit_area");
+        assert!(hit.size.width > 0.0 && hit.size.height > 0.0);
+        let center = Point::new(
+            hit.origin.x + hit.size.width / 2.0,
+            hit.origin.y + hit.size.height / 2.0,
+        );
+        let mut msgs = MsgQueue::new();
+        row.event(&Event::CursorMoved(center), area, &mut msgs);
+        assert_eq!(
+            row.cursor_icon(),
+            Some(danqing::CursorIcon::Pointer),
+            "悬停内嵌 Link 时 VersionRow 应转发手型"
+        );
+        row.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(row.cursor_icon(), None);
+        row.has_hint = false;
+        assert_eq!(row.hit_area(), None, "has_hint=false 时无命中区");
     }
 }

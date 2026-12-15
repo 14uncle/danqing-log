@@ -21,9 +21,13 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use danqing::widget::{EventResult, MsgQueue, TextInput, Widget};
+use danqing::widget::{
+    Button, ContextMenu, EmptyState, EventResult, IconKind, MenuItem, MsgQueue, Node, Text,
+    TextInput, Widget,
+};
 use danqing::{
     Color, Constraints, CursorIcon, Edges, Event, Key, LightTheme, MouseButton, NamedKey, Point,
     Rect, RectBatch, Size, TextBatch, Theme,
@@ -53,34 +57,136 @@ const AUX_FONT_SIZE: u16 = 12;
 const GUTTER_MIN: f32 = 56.0;
 /// 文本与行号槽间距。
 const GUTTER_GAP: f32 = 12.0;
-/// 展开标识区宽度 (行首 +/-, 独立于行号槽, 不与行号重叠)。
+/// 展开标识区宽度 (行首 chevron 图标槽, 独立于行号槽, 不与行号重叠)。
 const EXPAND_W: f32 = 20.0;
-/// 展开标识字号 (比正文大一号, 12px 太小看不清)。
-const EXPAND_FONT_SIZE: u16 = 16;
-/// 展开标识的两个字符: 折叠 / 展开。**必须全是 ASCII**。
-///
-/// 内嵌 `ofl-mono.ttf` 是 **GB2312 子集**, 不在里面的字符是 **0×0 空字形** ——
-/// 静默不画、不报错、不 panic。探针实测 MISSING: `−` (U+2212) / `✕` (U+2715) /
-/// `▶`(U+25B6) / `▼`(U+25BC)。
-/// **2026-09-15 用户实机报「展开之后 `-` 没有显示」, 正是代码里写了 `−` (U+2212)**
-/// —— 而紧挨着的注释本来就写着「用 ASCII `+-` 保可用」, 是代码没照注释做。
-/// 产品侧够不着框架的字体探针, 故把「只许 ASCII」提成常量, 由
-/// `expand_glyph_is_ascii_and_lights_up_on_hover` 钉住。
-const GLYPH_COLLAPSED: &str = "+";
-const GLYPH_EXPANDED: &str = "-";
+/// 展开标识图标边长（14px 近似旧 16px 文本 glyph 的视觉体量）。
+const EXPAND_ICON_SIZE: f32 = 14.0;
+
+/// 展开标识图标种类：折叠行右折角，已展开行下折角。
+fn expand_icon_kind(expanded: bool) -> IconKind {
+    if expanded {
+        IconKind::ChevronDown
+    } else {
+        IconKind::ChevronRight
+    }
+}
+
+/// 展开标识绘制矩形（行首 `EXPAND_W` 区内居中）—— paint 与命中同源。
+fn expand_icon_rect(area: Rect, row_y: f32) -> Rect {
+    Rect::from_xywh(
+        area.origin.x + (EXPAND_W - EXPAND_ICON_SIZE) / 2.0,
+        row_y + (ROW_HEIGHT - EXPAND_ICON_SIZE) / 2.0,
+        EXPAND_ICON_SIZE,
+        EXPAND_ICON_SIZE,
+    )
+}
+
 /// 底栏状态行高度。
 pub(crate) const STATUS_HEIGHT: f32 = 26.0;
 /// 命名会话入口标签 (SPEC-v1x-workspace-sessions D5)。
 const SESSIONS_BTN_LABEL: &str = "会话";
 /// 底栏「合并…」按钮标签 (merge-timeline T4, D6 入口)。
 const MERGE_BTN_LABEL: &str = "合并…";
+/// 底栏设置入口标签（图标代替旧 `⚙` 字符）。
+const SETTINGS_BTN_LABEL: &str = "设置";
+/// 图标+文字入口的图标边长（底栏 / 表头「列…」/ 过滤栏「字段…」共用）。
+const INLINE_ICON_SIZE: f32 = 12.0;
+/// 图标+文字入口的图标与文字间距。
+const INLINE_ICON_GAP: f32 = 4.0;
+
+/// 底栏可点入口（统一 hover / pressed / release-inside 状态机）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BottomEntry {
+    Merge,
+    Sessions,
+    Export,
+    Settings,
+}
+
+/// 底栏入口视觉态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryVisual {
+    Idle,
+    Hover,
+    Pressed,
+}
+
+fn entry_visual(
+    hover: Option<BottomEntry>,
+    pressed: Option<BottomEntry>,
+    entry: BottomEntry,
+) -> EntryVisual {
+    if pressed == Some(entry) {
+        EntryVisual::Pressed
+    } else if hover == Some(entry) {
+        EntryVisual::Hover
+    } else {
+        EntryVisual::Idle
+    }
+}
+
+fn entry_color(th: &impl Theme, visual: EntryVisual) -> Color {
+    match visual {
+        EntryVisual::Idle => th.text_secondary(),
+        EntryVisual::Hover => th.text_primary(),
+        EntryVisual::Pressed => th.accent(),
+    }
+}
+
+/// 底栏入口内容宽 = 图标 + 间距 + 文字（布局/命中/位置计数让位同源）。
+fn entry_content_width(texts: &mut TextBatch, label: &str) -> f32 {
+    INLINE_ICON_SIZE + INLINE_ICON_GAP + texts.measure(label, AUX_FONT_SIZE)
+}
+
+/// 画底栏入口（状态底 + 图标 + 文字），返回内容宽。
+#[allow(clippy::too_many_arguments)]
+fn paint_entry(
+    rects: &mut RectBatch,
+    texts: &mut TextBatch,
+    th: &impl Theme,
+    kind: IconKind,
+    label: &str,
+    x: f32,
+    sy: f32,
+    status_y: f32,
+    visual: EntryVisual,
+) -> f32 {
+    let text_w = texts.measure(label, AUX_FONT_SIZE);
+    let w = INLINE_ICON_SIZE + INLINE_ICON_GAP + text_w;
+    if visual != EntryVisual::Idle {
+        let bg = if visual == EntryVisual::Pressed {
+            crate::ui_kit::pressed_bg(th)
+        } else {
+            crate::ui_kit::hover_bg(th)
+        };
+        let pill = Rect::from_xywh(x - 4.0, status_y + 2.0, w + 8.0, STATUS_HEIGHT - 4.0);
+        rects.push_rect(pill, bg, 4.0);
+    }
+    let color = entry_color(th, visual);
+    let icon_y = status_y + (STATUS_HEIGHT - INLINE_ICON_SIZE) / 2.0;
+    crate::ui_kit::paint_icon(
+        rects,
+        texts,
+        kind,
+        Rect::from_xywh(x, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
+        color,
+    );
+    texts.push_text(
+        label,
+        x + INLINE_ICON_SIZE + INLINE_ICON_GAP,
+        sy,
+        AUX_FONT_SIZE,
+        color,
+    );
+    w
+}
 
 /// 更新角标直径 (逻辑像素; 圆点半径取直径之半)。SPEC-update-badge D1, 拟态值待验收 (e) 定档。
 const UPDATE_DOT_D: f32 = 6.0;
-/// 角标与「⚙ 设置」文字右缘的间隙。
+/// 角标与「设置」文字右缘的间隙。
 const UPDATE_DOT_GAP: f32 = 2.0;
 
-/// 角标几何 (纯函数): 挂「⚙ 设置」**文字**右上 —— X 在文字右缘外 [`UPDATE_DOT_GAP`],
+/// 角标几何 (纯函数): 挂「设置」**文字**右上 —— X 在文字右缘外 [`UPDATE_DOT_GAP`],
 /// Y 与**文字顶**齐平 (锚在文字, 不锚状态行: 26px 行顶会把点浮到标签上方 —— 评审抓出
 /// 的 D1 偏差)。**不进布局**: 自绘路径绝对定位, 显隐零位移 (pomodoro 是 widget 树,
 /// 才需要「常占槽位、颜色显隐」的对策, 这里不需要)。命中矩形由 [`settings_hit_rect`] 常算吞并。
@@ -170,13 +276,18 @@ enum HeaderHit {
     Handle(usize),
     /// 列体 (schema 下标) —— 拖拽换位的潜伏起点。
     Body(usize),
-    /// 「列…」按钮 —— 列管理弹层 (表头右键同发)。
+    /// 「列…」按钮 —— 列管理弹层**唯一入口** (表头右键入口 2026-12-15 用户裁去掉)。
     ColsButton,
     /// 不在表头命中区 (不叫 `None` —— 与 `Option::None` 撞名误读)。
     Miss,
 }
 /// 右侧滚动条宽度。
 const SCROLLBAR_W: f32 = 6.0;
+/// 右缘缩放条带让位 (SPEC-window-resize review F1): 窗户外圈 6px 归 danqing
+/// 边缘拖拽 (`Panel resize`), 竖滚动条整体**内缩** —— 可见拇指与命中带都必须
+/// 落在条带之外, 否则拖拇指会变成窗口缩放。真值取框架常量 (单一来源,
+/// 不许手抄 6.0); 内容右缘 (`text_right` / 行矩形 / 横滚范围) 全部按此收窄。
+const EDGE_GUTTER: f32 = danqing::EDGE_RESIZE_BAND;
 /// 滚动条拇指最小长度 (竖条取高度, 横条取宽度)。
 ///
 /// **2026-09-15 用户实机裁定后由 24 提到 48**: 当时那根竖条上是
@@ -210,8 +321,9 @@ struct VScroll {
     thumb_h: f32,
     /// 拇指可移动的距离 (轨道高 − 拇指高)。0 = 拖不动 (内容刚好铺满)。
     span: f32,
-    /// `top_row` 的上界。**与 paint 同口径** (`count − 可见行数`), 不是 app 的
-    /// `clamp_top` 那个 `count − 1` —— 只有取 paint 的口径, 逆运算才对得上。
+    /// `top_row` 的上界。**与 app `max_top()` 同口径** (`count − 可见行数`) ——
+    /// SPEC-bottom-clamp D2 起两界同值, 逆运算处处对得上 (早期 app 侧是
+    /// `count−1`, 那段时期才需要「取 paint 口径」的特别说明)。
     max_top: f64,
 }
 
@@ -229,7 +341,7 @@ fn v_scroll(area: Rect, rows_top: f32, list_h: f32, count: u64, top_row: f64) ->
     let thumb_h = (list_h * ratio).max(THUMB_MIN_H).min(list_h);
     let span = (list_h - thumb_h).max(0.0);
     let t = (top_row / max_top).clamp(0.0, 1.0) as f32;
-    let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+    let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
     Some(VScroll {
         hit: Rect::from_xywh(
             track_x - (SCROLLBAR_HIT_W - SCROLLBAR_W),
@@ -248,9 +360,11 @@ fn v_scroll(area: Rect, rows_top: f32, list_h: f32, count: u64, top_row: f64) ->
 impl VScroll {
     /// 拇指顶 y → `top_row` —— paint 里那两行的**逆运算**。拖拽只走这一支。
     ///
-    /// 往返一致 (验收 ①) 在 `top_row ∈ [0, max_top]` 内成立; 超出 (如 `GotoEnd`
-    /// 给的 `count − 1`) 会被 paint 夹到拇指底, 逆运算回来得到 `max_top` ——
-    /// 两者都是「在底部」, 但数值不等, 故不变量只在区间内谈。
+    /// 往返一致 (验收 ①) 在 `top_row ∈ [0, max_top]` 内成立; 超出 (如探针反馈
+    /// 滞后一帧、窗口变大后 tick 钳制前的瞬时 top) 会被 paint 夹到拇指底, 逆
+    /// 运算回来得到 `max_top` —— 两者都是「在底部」但数值不等, 不变量只在区间
+    /// 内谈。(早期举例是 `GotoEnd` 的 `count−1`; bottom-clamp D2 后它落
+    /// `max_top`, 不再越界。)
     fn top_row_at(&self, thumb_top: f32) -> f64 {
         if self.span <= 0.0 {
             return 0.0;
@@ -797,12 +911,117 @@ fn measure_row_geom(
 }
 
 /// 行锚定虚拟列表 (整窗唯一组件, 含搜索栏/过滤栏/表头/底栏状态行与滚动条)。
+/// N1 启动空态 (SPEC-ui-empty-state A1): 图标 + 标题 + 说明 + 动作钮
+/// 「打开文件…」——镜像 Ctrl+O 同路 (`Msg::PickLogFile` → 对话框 → `Msg::OpenFile`,
+/// `PickMergeSource` 对话框模式)。文案静态 (EmptyState 组件限制)。
+fn welcome_empty_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "丹青日志 LogLens")
+        .icon(IconKind::File)
+        .description("按 Ctrl+O 打开日志文件")
+        .action(
+            Button::themed(
+                &LightTheme,
+                Text::new("打开文件…".to_string())
+                    .font_size(FONT_SIZE)
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            )
+            .icon(IconKind::Folder)
+            .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+            .on_click(|| Msg::PickLogFile),
+        )
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// N2 无匹配结果 (A2): 过滤 0 命中。动作钮「清除筛选」= 既有 `Msg::ClearFilter`
+/// (histogram「清除筛选」同路)。
+fn no_match_empty_state() -> EmptyState {
+    EmptyState::themed(&LightTheme, "无匹配结果")
+        .icon(IconKind::Filter)
+        .description("试试放宽过滤条件, 或清除筛选")
+        .action(
+            Button::themed(
+                &LightTheme,
+                Text::new("清除筛选".to_string())
+                    .font_size(FONT_SIZE)
+                    .bind_color(|app: &LogApp| app.theme.theme().on_accent()),
+            )
+            .icon(IconKind::Close)
+            .bind_color(|app: &LogApp| app.theme.theme().accent())
+            .bind_icon_color(|app: &LogApp| app.theme.theme().on_accent())
+            .on_click(|| Msg::ClearFilter),
+        )
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
+/// 行右键菜单 (SPEC-ui-context-menus A): 条目静态 (无 bind_label) ——「夹 / 去
+/// 书签」双态文案 (Q1)。复制值**随信** (槽 Rc 与条目闭包共享, 右键时按唯一
+/// 构造点备好): 弹层内鼠标按下经 `dispatch_popup_event` 直达菜单节点、app 队列
+/// 直送 (命中即拥有)。表格菜单三目 + 分隔线, 原始菜单两项 (无格不出, Q2 宁缺);
+/// 快捷键列不挂 (Q4)。图标 `Copy`×2;「夹 / 去书签」无贴切图标 → 纯文字。
+fn row_menu(
+    table: bool,
+    row_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+    cell_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+) -> ContextMenu {
+    let row_fallback = std::rc::Rc::clone(&row_slot);
+    let mut m = ContextMenu::themed(&LightTheme, Text::new(String::new())).item(
+        MenuItem::new("复制行")
+            .icon(IconKind::Copy)
+            .on_click(move || Msg::CopyToClipboard {
+                source: CopySource::Row,
+                text: row_slot.take().unwrap_or_default(),
+            }),
+    );
+    if table {
+        m = m.item(
+            MenuItem::new("复制单元格值")
+                .icon(IconKind::Copy)
+                .on_click(move || {
+                    // 无格点位 (行号槽/展开区右键) = 三级链 Cell→Row 兜底
+                    // (`copy_source()` 既有语义); 回执按实际来源不撒谎。
+                    if let Some(t) = cell_slot.take() {
+                        Msg::CopyToClipboard {
+                            source: CopySource::Cell,
+                            text: t,
+                        }
+                    } else {
+                        Msg::CopyToClipboard {
+                            source: CopySource::Row,
+                            text: row_fallback.take().unwrap_or_default(),
+                        }
+                    }
+                }),
+        );
+    }
+    m.separator()
+        .item(MenuItem::new("夹 / 去书签").on_click(|| Msg::ToggleBookmark))
+        .bind_theme(|app: &LogApp| app.theme.theme())
+}
+
 pub(crate) struct LogView {
+    /// 视口行数探针 (SPEC-bottom-clamp D1): paint 每帧写入可见行数; 生产由 app
+    /// 持有并经 [`Self::with_viewport`] 注入 (共享), 独立构造 (测试) 自建一次性。
+    viewport: Arc<AtomicU32>,
     file: Option<Arc<LogFile>>,
     /// 是否已打开真实文件 (false = 无参启动空态, 画欢迎提示)。
     has_file: bool,
     /// Loading 占位文案 (async-open: 无旧文件 + job 在途; 空态分支改画打开进度)。
     loading_label: Option<(String, String)>,
+    /// 空态件 (SPEC-ui-empty-state N1/N2): 欢迎 / 无匹配结果。sync/layout 转发,
+    /// paint/event 按态走; `empty_area` = 列表区矩形 (paint 写, event 命中同源)。
+    welcome: EmptyState,
+    no_match: EmptyState,
+    empty_area: std::cell::Cell<Rect>,
+    /// 行右键菜单 (SPEC-ui-context-menus A, Q2 模式分双菜单: [表格, 原始])。
+    /// `children()` 露出给根派发 —— `paint_popups`/`dispatch_popup_*` 全走
+    /// children 递归, 键盘导航/点外收起零额外接线。
+    row_menus: [Node; 2],
+    /// 行菜单复制值槽 (右键备值、条目点击随信): 弹层内鼠标按下经
+    /// `dispatch_popup_event` **直达菜单节点、app 队列直送** (命中即拥有),
+    /// 复制值只能在右键时按唯一构造点算好塞进槽, 条目闭包点击时取。
+    menu_row_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
+    menu_cell_slot: std::rc::Rc<std::cell::Cell<Option<String>>>,
     top_row: f64,
     /// 选中的显示行。
     selected: u64,
@@ -860,17 +1079,18 @@ pub(crate) struct LogView {
     /// 设置按钮更新角标显隐 (D1): **sync 填充** (每帧从 `app_update::hint()` 读),
     /// paint 只读字段 —— VersionRow 同款注入惯例, 测试可构造注入、不碰全局 publish。
     has_update_hint: bool,
-    /// 设置按钮 hover 态 (event 写, paint 读)。
-    settings_hover: std::cell::Cell<bool>,
+    /// 底栏入口 hover 态 (event 写, paint 读)；None = 无。
+    bottom_hover: std::cell::Cell<Option<BottomEntry>>,
+    /// 底栏入口 pressed 锚点 (左键按下；release-inside 触发后复位)。
+    bottom_pressed: std::cell::Cell<Option<BottomEntry>>,
     /// 导出入口 (SPEC-v1x-export D7): 标签随作业态切换 (「导出…」↔「取消导出 N%」),
     /// 标签走 sync 注入 (与角标同款惯例); 显隐直接判 `has_file` (导出无对象不画)。
     export_label: String,
-    export_hover: std::cell::Cell<bool>,
+    /// 导出作业态（sync 注入；决定入口图标 Download ↔ Stop）。
+    export_running: bool,
     export_btn_rect: std::cell::Cell<Rect>,
-    /// 「会话」入口 (D5): hover + hit rect, export 同规。
-    sessions_hover: std::cell::Cell<bool>,
+    /// 「会话」入口 (D5): hit rect。
     sessions_btn_rect: std::cell::Cell<Rect>,
-    merge_hover: std::cell::Cell<bool>,
     merge_btn_rect: std::cell::Cell<Rect>,
     /// 列配置门快照 (G2): true = 免费态, 表头拖宽/换位手势不启动 (发升级提示)。
     col_gesture_free: bool,
@@ -883,6 +1103,8 @@ pub(crate) struct LogView {
     /// 交给 paint 判 (它本来就逐可见行 `parse_line` 一次); 鼠标一动就解析整行是
     /// T17 明确修掉过的同类倒退 (那次是 `bars()` 的 `display_count()`)。
     hover_expand: std::cell::Cell<bool>,
+    /// 展开标识 pressed 锚点（显示行；左键按下 → release-inside 才切换）。
+    pressed_expand: std::cell::Cell<Option<u64>>,
     // ---- 文本选区 (T3, 仅原始模式) ----
     /// 文本选区 (锚点/光标点 = 显示行 + 解码字节偏移); None 或空 = 无选区。
     selection: Option<TextSelection>,
@@ -906,6 +1128,8 @@ pub(crate) struct LogView {
     hover_handle: std::cell::Cell<Option<usize>>,
     /// hover 「列…」按钮。
     hover_cols_btn: std::cell::Cell<bool>,
+    /// pressed 「列…」按钮锚点（左键按下 → release-inside 才发 OpenColMenu）。
+    pressed_cols_btn: std::cell::Cell<bool>,
     /// 列宽拖拽 (T4, 视图局部预览; 抬起才提交, D2)。
     col_w_drag: std::cell::Cell<Option<ColWDrag>>,
     /// 表头换位拖拽 (T4): (schema 下标, 插入位) —— 潜伏超阈值才升级。
@@ -981,11 +1205,41 @@ impl MergeSel {
 }
 
 impl LogView {
+    /// 独立构造 (**仅测试**): 自建一次性视口探针 (初值 1 = 旧口径, 见 D1);
+    /// 生产建树走 [`Self::with_viewport`] 注入 app 的共享探针。
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_viewport(Arc::new(AtomicU32::new(1)))
+    }
+
+    /// 共享视口探针注入 (SPEC-bottom-clamp D1): paint 每帧写入可见行数,
+    /// app `max_top()` 据此计算视觉底。零框架改动 —— 全在 UI 线程, Relaxed 足够。
+    pub(crate) fn with_viewport(viewport: Arc<AtomicU32>) -> Self {
+        // 行菜单复制值槽: Rc 建一次, 菜单条目闭包与字段各持一份
+        let row_slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let cell_slot = std::rc::Rc::new(std::cell::Cell::new(None));
         Self {
+            viewport,
             file: None,
             has_file: false,
             loading_label: None,
+            welcome: welcome_empty_state(),
+            no_match: no_match_empty_state(),
+            empty_area: std::cell::Cell::new(Rect::default()),
+            row_menus: [
+                Box::new(row_menu(
+                    true,
+                    std::rc::Rc::clone(&row_slot),
+                    std::rc::Rc::clone(&cell_slot),
+                )),
+                Box::new(row_menu(
+                    false,
+                    std::rc::Rc::clone(&row_slot),
+                    std::rc::Rc::clone(&cell_slot),
+                )),
+            ],
+            menu_row_slot: row_slot,
+            menu_cell_slot: cell_slot,
             top_row: 0.0,
             selected: 0,
             focused: false,
@@ -1008,18 +1262,18 @@ impl LogView {
             sub_rows: std::collections::BTreeMap::new(),
             x_offset: std::cell::Cell::new(0.0),
             max_seen: std::cell::Cell::new(0.0),
-            settings_hover: std::cell::Cell::new(false),
+            bottom_hover: std::cell::Cell::new(None),
+            bottom_pressed: std::cell::Cell::new(None),
             export_label: String::new(),
-            export_hover: std::cell::Cell::new(false),
+            export_running: false,
             export_btn_rect: std::cell::Cell::new(Rect::default()),
-            sessions_hover: std::cell::Cell::new(false),
             sessions_btn_rect: std::cell::Cell::new(Rect::default()),
-            merge_hover: std::cell::Cell::new(false),
             merge_btn_rect: std::cell::Cell::new(Rect::default()),
             col_gesture_free: false, // 默认放行: 测试直构造零 sync = 付费语义; 生产 sync 每帧写真值
             settings_btn_rect: std::cell::Cell::new(Rect::default()),
             hover_row: std::cell::Cell::new(u64::MAX),
             hover_expand: std::cell::Cell::new(false),
+            pressed_expand: std::cell::Cell::new(None),
             selection: None,
             last_expand_rev: 0,
             selected_cell: None,
@@ -1029,6 +1283,7 @@ impl LogView {
             cols_btn_rect: std::cell::Cell::new(Rect::default()),
             hover_handle: std::cell::Cell::new(None),
             hover_cols_btn: std::cell::Cell::new(false),
+            pressed_cols_btn: std::cell::Cell::new(false),
             col_w_drag: std::cell::Cell::new(None),
             col_move_drag: std::cell::Cell::new(None),
             header_press: None,
@@ -1051,6 +1306,18 @@ impl LogView {
             merge_traced: false,
             merge_sel_rev_seen: 0,
         }
+    }
+
+    /// 指针落在哪个底栏入口（矩形由 paint 缓存；无则 None）。
+    fn bottom_entry_at(&self, p: Point) -> Option<BottomEntry> {
+        [
+            (BottomEntry::Settings, self.settings_btn_rect.get()),
+            (BottomEntry::Export, self.export_btn_rect.get()),
+            (BottomEntry::Sessions, self.sessions_btn_rect.get()),
+            (BottomEntry::Merge, self.merge_btn_rect.get()),
+        ]
+        .into_iter()
+        .find_map(|(entry, rect)| (rect.size.width > 0.0 && rect.contains(p)).then_some(entry))
     }
 
     /// 表格模式 = 模式开关开 + 列定义在手 (构造保证同生同灭, 这里仍取交集防御)。
@@ -1247,7 +1514,7 @@ impl LogView {
     /// 判据取「条能出现的位置」而非「条此刻存在」: 宁可多算一次, 不可漏掉 ——
     /// 条不存在时 `bars()` 会返回 `None`, 后面的逻辑本来就出不来结果。
     fn near_bar(area: Rect, list_bottom: f32, p: Point) -> bool {
-        let right = area.origin.x + area.size.width - SCROLLBAR_HIT_W;
+        let right = area.origin.x + area.size.width - SCROLLBAR_HIT_W - EDGE_GUTTER;
         p.x >= right || p.y >= list_bottom - SCROLLBAR_HIT_W
     }
 
@@ -1355,13 +1622,6 @@ impl LogView {
         self.selection.as_ref().filter(|s| !s.is_empty())
     }
 
-    /// 展开标识区的命中判定与绘制位置 —— **S2 (2026-09-14)**: 原先
-    /// paint (`area.origin.x + 2.0`) 与 event (`position.x - area.origin.x < EXPAND_W`)
-    /// 两处各写同一个常量, 「同规则同常量」只靠注释维持。抽成单点, 两处同源。
-    fn expand_glyph_x(area: Rect) -> f32 {
-        area.origin.x + 2.0
-    }
-
     /// 展开标识区命中: 表格模式且 x 落在 [area.origin.x, area.origin.x + EXPAND_W)。
     fn in_expand_glyph(&self, area: Rect, position: Point) -> bool {
         self.table_mode() && position.x - area.origin.x < EXPAND_W
@@ -1378,7 +1638,7 @@ impl LogView {
     /// 文本区右缘。同 [`Self::text_x`]: paint 与滚动条命中必须同源
     /// (T17 的横条可拖区就压在这儿)。
     fn text_right(area: Rect) -> f32 {
-        area.origin.x + area.size.width - SCROLLBAR_W - 6.0
+        area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER
     }
 
     /// 列表区内的相对 y → 显示行。**与 paint 的行锚定同源** (paint 逐行递增,
@@ -1515,6 +1775,20 @@ impl LogView {
     /// 同源 (字符串裸值/其余紧凑), **不受列宽截断省略影响**。
     /// 行 parse 失败 / 无该字段 / 子行 / **显示行越界** → None
     /// (不产生选中, 也不复制)。
+    /// 行复制值 (三级链行兜底的**唯一构造点** —— Ctrl+C 链路与行右键菜单两路
+    /// 共用, SPEC-ui-context-menus A): 子行走 `sub_row_text`, 正行走原文。
+    fn row_value(&self, display_row: u64) -> Option<String> {
+        let (line_no, sub_off) = self.line_at(display_row);
+        if sub_off > 0 {
+            self.sub_rows
+                .get(&line_no)
+                .and_then(|v| v.get(sub_off - 1))
+                .map(sub_row_text)
+        } else {
+            Some(self.file.as_ref()?.line_lossy(line_no).into_owned())
+        }
+    }
+
     fn cell_value(&self, row: u64, col_idx: usize) -> Option<String> {
         // 越界行守卫 (2026-09-14 审查 #1): 列表区下方空白处按下时 row 由 y 反算,
         // 可以是任意值, 而 `line_at` 对越界行走 `unwrap_or((0, 0))` 会**塌缩成
@@ -1617,12 +1891,23 @@ impl Widget for LogView {
         self.file = Some(Arc::clone(&app.file));
         self.has_file = app.has_file;
         self.loading_label = app.loading_label.clone();
+        // 空态件每帧同步 (bind_theme 颜色流 + 动作钮态)
+        self.welcome.sync(state);
+        self.no_match.sync(state);
+        // 行菜单同款逐帧同步 (2026-12-15 实机验收回归: `children()` 露出只
+        // 解决根派发, 字段子节点仍要宿主亲手踢 sync/layout —— 否则暗色主题
+        // 不流动、`menu_size` 恒 0 屏上零尺寸画不出来)。
+        for menu in &mut self.row_menus {
+            menu.sync(state);
+        }
         self.top_row = app.cur_top();
         self.selected = app.cur_selected();
         self.status = app.status.clone();
         self.status_error = app.status_error;
         self.notice = app.notice.clone();
-        self.export_label = if app.export_job.is_running() {
+        let export_running = app.export_job.is_running();
+        self.export_running = export_running;
+        self.export_label = if export_running {
             let pct = (app.export_job.progress() * 100)
                 .checked_div(app.export_job.total())
                 .unwrap_or(0);
@@ -1715,7 +2000,18 @@ impl Widget for LogView {
         }
     }
 
-    fn layout(&mut self, constraints: Constraints, _texts: &mut TextBatch) -> Size {
+    fn layout(&mut self, constraints: Constraints, texts: &mut TextBatch) -> Size {
+        // 空态件布局缓存 (内容自然尺寸; 双轴居中由 paint 传入列表区完成)
+        self.welcome
+            .layout(Constraints::loose(constraints.max()), texts);
+        self.no_match
+            .layout(Constraints::loose(constraints.max()), texts);
+        // 行菜单布局缓存 (菜单宽/条目行几何只在 ContextMenu::layout 里算 ——
+        // 缺席则 `menu_size` 恒 0/`rows` 空: popup_area 是零尺寸 Rect, 屏上
+        // 画不出来、条目也命中不了。2026-12-15 实机验收回归)。
+        for menu in &mut self.row_menus {
+            menu.layout(Constraints::loose(constraints.max()), texts);
+        }
         constraints.max()
     }
 
@@ -1750,9 +2046,6 @@ impl Widget for LogView {
         let aux_line_h = texts.line_height(f32::from(AUX_FONT_SIZE));
         let aux_baseline_off =
             (ROW_HEIGHT - aux_line_h) / 2.0 + texts.ascent(f32::from(AUX_FONT_SIZE));
-        let expand_line_h = texts.line_height(f32::from(EXPAND_FONT_SIZE));
-        let row_baseline_off =
-            (ROW_HEIGHT - expand_line_h) / 2.0 + texts.ascent(f32::from(EXPAND_FONT_SIZE));
 
         // 表格模式: 列布局 (列宽 = 采样字符宽实测 + 内边距, ≤16 列常量成本;
         // 水平滚动: 列区整体左移, 滚出左右缘的列整列不画)
@@ -1869,20 +2162,43 @@ impl Widget for LogView {
                     0.0,
                 );
             }
-            // 「列…」按钮 (T3/D3): 固定表头右角, 不随 x_offset; hit rect 4px 内垫
-            // (export_hit_rect 同款垫法), paint 写 event 读。
-            let btn_w = texts.measure(COLS_BTN_LABEL, FONT_SIZE);
+            // 「列…」按钮 (T3/D3): 图标 12px + 4px + 文本，固定表头右角不随
+            // x_offset；hover/pressed 圆角底 + hand；hit rect 含左右 4px 内垫。
+            let btn_text_w = texts.measure(COLS_BTN_LABEL, FONT_SIZE);
+            let btn_w = INLINE_ICON_SIZE + INLINE_ICON_GAP + btn_text_w;
             let btn_x = text_right - btn_w - 8.0;
-            let btn_color = if self.hover_cols_btn.get() {
+            let pressed = self.pressed_cols_btn.get();
+            let hovered = self.hover_cols_btn.get();
+            if pressed || hovered {
+                let bg = if pressed {
+                    crate::ui_kit::pressed_bg(&th)
+                } else {
+                    crate::ui_kit::hover_bg(&th)
+                };
+                rects.push_rect(
+                    Rect::from_xywh(btn_x - 4.0, hy + 2.0, btn_w + 8.0, HEADER_H - 4.0),
+                    bg,
+                    4.0,
+                );
+            }
+            let btn_color = if pressed || hovered {
                 th.accent()
             } else {
                 th.text_secondary()
             };
+            let icon_y = hy + (HEADER_H - INLINE_ICON_SIZE) / 2.0;
+            crate::ui_kit::paint_icon(
+                rects,
+                texts,
+                IconKind::Columns,
+                Rect::from_xywh(btn_x, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
+                btn_color,
+            );
             fit_push(
                 texts,
                 COLS_BTN_LABEL,
-                btn_w + 1.0,
-                btn_x,
+                btn_text_w + 1.0,
+                btn_x + INLINE_ICON_SIZE + INLINE_ICON_GAP,
                 hy + baseline_off,
                 FONT_SIZE,
                 btn_color,
@@ -1901,33 +2217,47 @@ impl Widget for LogView {
         // 可见行窗口: 唯一有渲染成本的部分, 与文件大小无关
         let rows_top = area.origin.y + chrome_top;
         let rows_bottom = rows_top + list_h;
+        // SPEC-bottom-clamp D1: 每帧上报可见行数 (**毫行定点 ×1000** —— 与滚动条
+        // 几何 `list_h / ROW_HEIGHT` 同式含小数半行, 保证「拖到条底 = 内容贴底」
+        // 两界同值)。放行循环与空态分支**之前** —— 空态/加载态同样如实上报。
+        self.viewport.store(
+            (((list_h / ROW_HEIGHT) * 1000.0).round() as u32).max(1000),
+            Ordering::Relaxed,
+        );
         // 选区 (T3): 命中几何随可见窗口逐帧重建; 行选中视觉不再因选区存在而让位
         // (T6, 2026-09-14 实机 M0 P10: 原先 `has_text_sel` 压制选中行底与 accent 竖条)
         self.row_geom.borrow_mut().clear();
-        // 空态欢迎 (无参启动): 列表区居中两行提示; 行循环 count=0 本就不画
+        // 空态 (SPEC-ui-empty-state N1/N2): 无参启动出 EmptyState 欢迎 (动作钮
+        // 「打开文件…」镜像 Ctrl+O 同路); 过滤 0 命中出「无匹配结果」。行循环
+        // count=0 本就不画。loading 变体 (文件名 + 进度行) 留自绘两行 —— 动态串
+        // 不合 EmptyState 静态文案限制 (组件无 bind_title), 且它是打开管道的
+        // 阶段感知加载态本体 (interaction-states B3 既定), 不换组件。
+        let empty_area = Rect::from_xywh(area.origin.x, rows_top, area.size.width, list_h);
+        self.empty_area.set(empty_area);
         if !self.has_file {
-            let mid_y = rows_top + list_h / 2.0;
-            // Loading (async-open): 文件名 + 进度行; 否则欢迎语
-            let (title, hint) = match &self.loading_label {
-                Some((name, progress)) => (name.as_str(), progress.as_str()),
-                None => ("丹青日志 LogLens", "按 Ctrl+O 打开日志文件"),
-            };
-            let title_w = texts.measure(title, 16);
-            texts.push_text(
-                title,
-                area.origin.x + (area.size.width - title_w) / 2.0,
-                mid_y - 12.0,
-                16,
-                th.text_primary(),
-            );
-            let hint_w = texts.measure(hint, FONT_SIZE);
-            texts.push_text(
-                hint,
-                area.origin.x + (area.size.width - hint_w) / 2.0,
-                mid_y + 12.0,
-                FONT_SIZE,
-                th.text_secondary(),
-            );
+            if let Some((name, progress)) = &self.loading_label {
+                let mid_y = rows_top + list_h / 2.0;
+                let title_w = texts.measure(name, 16);
+                texts.push_text(
+                    name,
+                    area.origin.x + (area.size.width - title_w) / 2.0,
+                    mid_y - 12.0,
+                    16,
+                    th.text_primary(),
+                );
+                let hint_w = texts.measure(progress, FONT_SIZE);
+                texts.push_text(
+                    progress,
+                    area.origin.x + (area.size.width - hint_w) / 2.0,
+                    mid_y + 12.0,
+                    FONT_SIZE,
+                    th.text_secondary(),
+                );
+            } else {
+                self.welcome.paint(empty_area, rects, texts);
+            }
+        } else if self.filtered.is_some() && count == 0 {
+            self.no_match.paint(empty_area, rects, texts);
         }
         // merge-timeline 腿一 T3: 合并三栏表头 (时间|源|消息) —— 必须在行裁剪区
         // **外** (裁剪只护行区; 表头画进裁剪区会被整片裁掉 = 永远看不见)。
@@ -2023,8 +2353,12 @@ impl Widget for LogView {
                 if y + ROW_HEIGHT <= rows_top {
                     continue;
                 }
-                let row_rect =
-                    Rect::from_xywh(area.origin.x, y, area.size.width - SCROLLBAR_W, ROW_HEIGHT);
+                let row_rect = Rect::from_xywh(
+                    area.origin.x,
+                    y,
+                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
+                    ROW_HEIGHT,
+                );
                 // 选中 (底色 + 左 accent 条) → hover —— 层级与单文件一致。
                 if pos == self.selected && self.focused {
                     rects.push_rect(row_rect, row_band_bg(self.theme), 0.0);
@@ -2126,7 +2460,7 @@ impl Widget for LogView {
                 row_y,
                 |j| self.line_at(j).1 > 0,
                 area.origin.x,
-                area.size.width - SCROLLBAR_W,
+                area.size.width - SCROLLBAR_W - EDGE_GUTTER,
             ) {
                 rects.push_rect(block, expand_block_bg(self.theme), 0.0);
             }
@@ -2147,8 +2481,12 @@ impl Widget for LogView {
                 // 奇数显示行, 绝对行号奇偶, 滚动时不游动)
                 // → 命中行底 (hit_row_bg, 弱一档) → 选中 (底色 + 左侧 3px 强调条)
                 // → hover (永画, 压过命中行底 —— 「指针现在在哪」必须盖过「搜索留下的痕迹」)
-                let row_rect =
-                    Rect::from_xywh(area.origin.x, y, area.size.width - SCROLLBAR_W, ROW_HEIGHT);
+                let row_rect = Rect::from_xywh(
+                    area.origin.x,
+                    y,
+                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
+                    ROW_HEIGHT,
+                );
                 let (line_no, sub_off) = self.line_at(i);
                 let is_sub_row = sub_off > 0;
                 // 展开块底色已在上面整层铺完 (2026-09-13): 子行原先与真实行长得一模一样
@@ -2175,7 +2513,7 @@ impl Widget for LogView {
                                 Rect::from_xywh(
                                     area.origin.x,
                                     y,
-                                    area.size.width - SCROLLBAR_W,
+                                    area.size.width - SCROLLBAR_W - EDGE_GUTTER,
                                     ROW_HEIGHT,
                                 ),
                                 hit_row_bg(self.theme),
@@ -2271,7 +2609,7 @@ impl Widget for LogView {
                     // 书签竖条: 行号槽左缘 3px 满行高。金色行号单兵作战时扫屏不可见
                     // (用户实机「这功能体现在哪」), 竖条成列才能用余光扫到。
                     // x=EXPAND_W: 与 x=0 的选中 accent 竖条错位, 选中+书签同存时
-                    // 两条都可见; 表格模式的 +/- 在 [0,EXPAND_W) 内, 不撞。
+                    // 两条都可见; 表格模式的 chevron 图标在 [0,EXPAND_W) 内, 不撞。
                     rects.push_rect(
                         Rect::from_xywh(area.origin.x + EXPAND_W, y, 3.0, ROW_HEIGHT),
                         bookmark_color(self.theme),
@@ -2330,28 +2668,27 @@ impl Widget for LogView {
                     // 取顶层字段紧凑显示; level 列按级别着色;
                     // 水平滚动: 左缘切断走 scroll_trim (亚字符平滑)
                     let parsed = jsonl::parse_line(raw);
-                    // 展开开关: + 可展开未展开 / - 已展开 (表格模式专属, 独立展开区)
-                    // (字体是 GB2312 子集, 无 +/- 几何形, 用 ASCII +- 保可用)
+                    // 展开开关: 折叠 → ChevronRight / 已展开 → ChevronDown（掩码
+                    // 图标，替代旧 ASCII `+`/`-` 文本字形；表格模式专属）。
                     let expanded_here = self.expanded.is_expanded(line_no);
                     let expandable = parsed.as_ref().is_some_and(jsonl::is_expandable);
                     if expanded_here || expandable {
-                        // 字符见 `GLYPH_EXPANDED` / `GLYPH_COLLAPSED` 上的说明
-                        // (ASCII 约束是硬要求, 不是风格)。
-                        let glyph = if expanded_here {
-                            GLYPH_EXPANDED
+                        let pressed_here = self.pressed_expand.get() == Some(i);
+                        let hot =
+                            (self.hover_expand.get() && i == self.hover_row.get()) || pressed_here;
+                        let color = if pressed_here {
+                            crate::ui_kit::pressed_over(th.accent(), &th)
+                        } else if hot {
+                            th.accent()
                         } else {
-                            GLYPH_COLLAPSED
+                            th.text_primary()
                         };
-                        // P3 的另一半: **可点却无任何 hover 指示**。悬停时换 accent 色。
-                        // 只在真有 glyph 的行点亮 —— `hover_expand` 只说明指针在展开列里,
-                        // 「这一行画不画 glyph」是 paint 才知道的事 (见字段注释)。
-                        let hot = self.hover_expand.get() && i == self.hover_row.get();
-                        texts.push_text(
-                            glyph,
-                            Self::expand_glyph_x(area),
-                            y + row_baseline_off,
-                            EXPAND_FONT_SIZE,
-                            if hot { th.accent() } else { th.text_primary() },
+                        crate::ui_kit::paint_icon(
+                            rects,
+                            texts,
+                            expand_icon_kind(expanded_here),
+                            expand_icon_rect(area, y),
+                            color,
                         );
                     }
                     for (cx, cw, col) in &cols {
@@ -2489,7 +2826,7 @@ impl Widget for LogView {
         // 滚动条: 拇指尺寸 ∝ 视口/全文, 位置 ∝ top_row (显示行域)
         // 几何走 `v_scroll` 单点 (T17) —— 拖拽是它的逆运算, 两处各推一份会漂。
         if let Some(sb) = v_scroll(area, rows_top, list_h, count, self.top_row) {
-            let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+            let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
             rects.push_rect(
                 Rect::from_xywh(track_x, sb.track_top, SCROLLBAR_W, list_h),
                 th.divider(),
@@ -2544,24 +2881,29 @@ impl Widget for LogView {
             );
             texts.push_text(notice_text, nx, sy, AUX_FONT_SIZE, th.text_primary());
         }
-        // 设置入口 (S2): ⚙ 设置 — 位置计数左侧, hover 可辨
-        let settings_label = "⚙ 设置";
-        let settings_w = texts.measure(settings_label, AUX_FONT_SIZE);
+        // 底栏入口统一图标化（图标 12px + 4px 间距 + 文字），自右向左：
+        // 设置 / 导出（仅单文件）/ 会话 / 合并；hover/pressed 状态底与前景色同源。
+        let settings_label = SETTINGS_BTN_LABEL;
+        let settings_w = entry_content_width(texts, settings_label);
         let settings_x = area.origin.x + area.size.width - SCROLLBAR_W - 10.0 - settings_w;
         let text_top = sy - texts.ascent(f32::from(AUX_FONT_SIZE));
         let settings_rect = settings_hit_rect(settings_x, settings_w, text_top, status_y);
         self.settings_btn_rect.set(settings_rect);
-        let settings_color = if self.settings_hover.get() {
-            th.text_primary()
-        } else {
-            th.text_secondary()
-        };
-        texts.push_text(
+        let settings_visual = entry_visual(
+            self.bottom_hover.get(),
+            self.bottom_pressed.get(),
+            BottomEntry::Settings,
+        );
+        paint_entry(
+            rects,
+            texts,
+            &th,
+            IconKind::Settings,
             settings_label,
             settings_x,
             sy,
-            AUX_FONT_SIZE,
-            settings_color,
+            status_y,
+            settings_visual,
         );
         // 更新角标 (SPEC-update-badge D1): 有新版时文字右上亮 6px accent 圆点, 无新版零痕迹。
         // 两轨通用 —— 显隐读 sync 填充的字段 (注入惯例), 不在 paint 里现查 hint()。
@@ -2572,25 +2914,34 @@ impl Widget for LogView {
             self.has_update_hint,
             th.accent(),
         );
-        // 导出入口 (SPEC-v1x-export D7): 设置入口左侧; 作业态标签变「取消导出 N%」
-        // (同一按钮 = 取消, spec D2 单作业语义)。空态不画 (导出无对象)。
-        // 合并工作区不画 (腿一 T3: 合并时间线的导出口径随 T9 实测波再裁)。
+        // 导出入口 (SPEC-v1x-export D7): 设置入口左侧; 作业态标签/图标切
+        // 「取消导出 N%」+ Stop (同一按钮 = 取消, spec D2 单作业语义)。
+        // 空态不画 (导出无对象)。合并工作区不画 (腿一 T3)。
         let export_anchor_x = if self.has_file && !self.merge_active {
-            let export_w = texts.measure(&self.export_label, AUX_FONT_SIZE);
+            let export_w = entry_content_width(texts, &self.export_label);
             let export_x = settings_x - 16.0 - export_w;
             self.export_btn_rect
                 .set(export_hit_rect(export_x, export_w, status_y));
-            let export_color = if self.export_hover.get() {
-                th.text_primary()
+            let visual = entry_visual(
+                self.bottom_hover.get(),
+                self.bottom_pressed.get(),
+                BottomEntry::Export,
+            );
+            let kind = if self.export_running {
+                IconKind::Stop
             } else {
-                th.text_secondary()
+                IconKind::Download
             };
-            texts.push_text(
+            paint_entry(
+                rects,
+                texts,
+                &th,
+                kind,
                 &self.export_label,
                 export_x,
                 sy,
-                AUX_FONT_SIZE,
-                export_color,
+                status_y,
+                visual,
             );
             export_x
         } else {
@@ -2602,16 +2953,26 @@ impl Widget for LogView {
         // 合并工作区**照画** (T8 翻案: 合并组会话载荷已接通 —— 保存带 merge
         // 段, 应用重开源组重建合并, apply_session 有载荷分流)。
         let sessions_anchor_x = if self.has_file {
-            let sw = texts.measure(SESSIONS_BTN_LABEL, AUX_FONT_SIZE);
+            let sw = entry_content_width(texts, SESSIONS_BTN_LABEL);
             let sx = export_anchor_x - 16.0 - sw;
             self.sessions_btn_rect
                 .set(export_hit_rect(sx, sw, status_y));
-            let sessions_color = if self.sessions_hover.get() {
-                th.text_primary()
-            } else {
-                th.text_secondary()
-            };
-            texts.push_text(SESSIONS_BTN_LABEL, sx, sy, AUX_FONT_SIZE, sessions_color);
+            let visual = entry_visual(
+                self.bottom_hover.get(),
+                self.bottom_pressed.get(),
+                BottomEntry::Sessions,
+            );
+            paint_entry(
+                rects,
+                texts,
+                &th,
+                IconKind::Save,
+                SESSIONS_BTN_LABEL,
+                sx,
+                sy,
+                status_y,
+                visual,
+            );
             sx
         } else {
             self.sessions_btn_rect.set(Rect::default());
@@ -2620,15 +2981,25 @@ impl Widget for LogView {
         // 合并入口 (merge-timeline T4, D6): 会话入口左侧; 空态不画 (合并以当前
         // 文件为主源, 无主源无合并)。合并工作区**仍画** —— 它就是源管理弹层入口。
         let merge_anchor_x = if self.has_file {
-            let mw = texts.measure(MERGE_BTN_LABEL, AUX_FONT_SIZE);
+            let mw = entry_content_width(texts, MERGE_BTN_LABEL);
             let mx = sessions_anchor_x - 16.0 - mw;
             self.merge_btn_rect.set(export_hit_rect(mx, mw, status_y));
-            let merge_color = if self.merge_hover.get() {
-                th.text_primary()
-            } else {
-                th.text_secondary()
-            };
-            texts.push_text(MERGE_BTN_LABEL, mx, sy, AUX_FONT_SIZE, merge_color);
+            let visual = entry_visual(
+                self.bottom_hover.get(),
+                self.bottom_pressed.get(),
+                BottomEntry::Merge,
+            );
+            paint_entry(
+                rects,
+                texts,
+                &th,
+                IconKind::Merge,
+                MERGE_BTN_LABEL,
+                mx,
+                sy,
+                status_y,
+                visual,
+            );
             mx
         } else {
             self.merge_btn_rect.set(Rect::default());
@@ -2659,23 +3030,68 @@ impl Widget for LogView {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        // 行菜单 hover 转发 (SPEC-ui-context-menus): CursorMoved 不进弹层优先
+        // 分发 (「移动类事件继续走全树广播」语义), 菜单高亮靠宿主转递; 菜单
+        // 打开时的按下/键盘由 `dispatch_popup_event`/`dispatch_popup_key`
+        // **直达菜单节点** (命中即拥有), 不经此处。
+        if matches!(event, Event::CursorMoved(_) | Event::CursorLeft) {
+            for menu in &mut self.row_menus {
+                menu.event(event, area, msgs);
+            }
+        }
+        // 菜单展开期间屏蔽底层 hover (2026-12-15 验收回归): CursorMoved 走全树
+        // 广播, 指针压在弹层条目上时若继续按屏下坐标算 `hover_row`, 菜单项
+        // 高亮与底下表格行 hover 会同时亮 (两套命中混淆)。菜单开着 = 弹层握有
+        // 点位, 清掉本组件全部 hover 缓存后短路 (菜单自身高亮已由上面的转发更新)。
+        if matches!(event, Event::CursorMoved(_))
+            && self.row_menus.iter().any(|m| m.popup_area().is_some())
+        {
+            self.bottom_hover.set(None);
+            self.bottom_pressed.set(None);
+            self.hover_cols_btn.set(false);
+            self.pressed_cols_btn.set(false);
+            self.hover_handle.set(None);
+            self.hover_row.set(u64::MAX);
+            self.hover_bar.set(None);
+            self.hover_expand.set(false);
+            self.pressed_expand.set(None);
+            return EventResult::Ignored;
+        }
+        // 空态动作钮转发 (SPEC-ui-empty-state N1/N2): 命中几何 = paint 缓存的
+        // 列表区 (hit 同源), 只在对应空态活动时转发 (其余事件照常落行区逻辑)。
+        let welcome_active = !self.has_file && self.loading_label.is_none();
+        let no_match_active = self.has_file && self.filtered.is_some() && self.display_count() == 0;
+        let active_empty = if welcome_active {
+            Some(&mut self.welcome)
+        } else if no_match_active {
+            Some(&mut self.no_match)
+        } else {
+            None
+        };
+        if let Some(es) = active_empty
+            && es.event(event, self.empty_area.get(), msgs) == EventResult::Consumed
+        {
+            return EventResult::Consumed;
+        }
         let chrome_top = self.chrome_top();
         let list_h = (area.size.height - chrome_top - STATUS_HEIGHT).max(0.0);
         match event {
-            // hover 跟踪 (设置按钮 + 列表行): 矩形已含绝对坐标 (paint 计算)
+            // hover 跟踪 (底栏入口 + 列表行): 矩形已含绝对坐标 (paint 计算)
             Event::CursorMoved(position) => {
-                self.settings_hover
-                    .set(self.settings_btn_rect.get().contains(*position));
-                self.export_hover
-                    .set(self.export_btn_rect.get().contains(*position));
-                self.sessions_hover
-                    .set(self.sessions_btn_rect.get().contains(*position));
-                self.merge_hover
-                    .set(self.merge_btn_rect.get().contains(*position));
+                let hit_entry = self.bottom_entry_at(*position);
+                self.bottom_hover.set(hit_entry);
+                if let Some(entry) = self.bottom_pressed.get()
+                    && hit_entry != Some(entry)
+                {
+                    self.bottom_pressed.set(None);
+                }
                 // T3: 表头 hover (手柄/「列…」) —— 命中几何来自 paint 缓存 (D2)
                 let hhit = self.header_hit_at(area, *position);
                 self.hover_cols_btn
                     .set(matches!(hhit, HeaderHit::ColsButton));
+                if self.pressed_cols_btn.get() && !matches!(hhit, HeaderHit::ColsButton) {
+                    self.pressed_cols_btn.set(false);
+                }
                 self.hover_handle.set(match hhit {
                     HeaderHit::Handle(idx) => Some(idx),
                     _ => None,
@@ -2737,6 +3153,13 @@ impl Widget for LogView {
                 // —— 列表下方空白反算出的越界行不该点亮任何东西。
                 self.hover_expand
                     .set(in_list && self.in_expand_glyph(area, *position));
+                if let Some(prow) = self.pressed_expand.get()
+                    && (!in_list
+                        || !self.in_expand_glyph(area, *position)
+                        || self.row_at(rel_y) != prow)
+                {
+                    self.pressed_expand.set(None);
+                }
                 // 框选跟手 (T3): 按下未抬起期间, 超阈值即升级/更新选区;
                 // 命中失败 (拖出列表/不可选行) 冻结 caret 在最后有效点
                 if let Some((arow, abyte, pos0)) = self.press {
@@ -2763,15 +3186,17 @@ impl Widget for LogView {
                 EventResult::Ignored // 不消费, 让其他组件也能响应 hover
             }
             Event::CursorLeft => {
-                self.settings_hover.set(false);
-                self.export_hover.set(false);
-                self.sessions_hover.set(false);
-                self.merge_hover.set(false);
+                self.bottom_hover.set(None);
+                self.bottom_pressed.set(None);
+                self.hover_cols_btn.set(false);
+                self.pressed_cols_btn.set(false);
+                self.hover_handle.set(None);
                 self.hover_row.set(u64::MAX);
                 // T17: 第三个缓存也要清 —— 漏了它, 指针甩出窗口后拇指会保持
                 // 加深态、`cursor_icon` 仍返回手型, 直到下一次进窗才复位。
                 self.hover_bar.set(None);
                 self.hover_expand.set(false); // P3: 同第三个缓存, 离窗必须一起清
+                self.pressed_expand.set(None);
                 // 按下未拖动就离窗 = 放弃潜伏选区; 框选中离窗保留
                 // (窗口最大化下边缘拖出是常态, 回窗继续跟手)
                 if !self.dragging {
@@ -2796,8 +3221,13 @@ impl Widget for LogView {
                 };
                 if dx != 0.0 {
                     // event 无 TextBatch, 视口宽用最小行号槽近似; 钳制目标随 max_seen 生长
-                    let viewport_w =
-                        (area.size.width - GUTTER_MIN - GUTTER_GAP - SCROLLBAR_W - 16.0).max(1.0);
+                    let viewport_w = (area.size.width
+                        - GUTTER_MIN
+                        - GUTTER_GAP
+                        - SCROLLBAR_W
+                        - EDGE_GUTTER
+                        - 16.0)
+                        .max(1.0);
                     self.x_offset.set(clamp_x(
                         self.x_offset.get() - dx * 40.0,
                         self.max_seen.get(),
@@ -2817,53 +3247,45 @@ impl Widget for LogView {
                 button,
                 ..
             } => {
-                // 表头右键 = 开列管理 (D3, 与「列…」按钮同 Msg) —— **必须在左键
-                // 筛选之前** (评审 Critical/深潜 A2: 原先放在 `button != Left`
-                // 提前返回之后, 是永远到不了的死代码, D3 第二入口从未接通)。
-                // 仅表头行; 表头外右键照旧 P29「不冒充左键」(Ignored 放行应用层)。
-                if *button == MouseButton::Right
-                    && self.table_mode()
-                    && (area.origin.y..area.origin.y + HEADER_H).contains(&position.y)
-                {
-                    msgs.push(Box::new(Msg::OpenColMenu));
-                    return EventResult::Consumed;
+                // 行区右键 = 行菜单 (SPEC-ui-context-menus A, 2026-12-13 翻案
+                // P29 行区段): 先选中命中行 (`Msg::Select` 同左键点选, 文本选区
+                // 不触), 备好复制值 (`row_value`/`cell_value` 唯一构造点), 再把
+                // 事件放给行菜单 (ContextMenu 自己锚定光标弹出)。命中判据与左键
+                // 行点选**同一式子** (rel_y + 行数, P20 两判据序不换)。表头行
+                // `rel_y` 为负自然落 Ignored —— 表头右键入口已按用户 2026-12-15
+                // 验收裁决去掉 (列管理只留「列…」按钮); 合并视图不出 (v1 边界:
+                // 源切片/merge bundle 特殊语义另议)。
+                if *button == MouseButton::Right && !self.merge_active && self.has_file {
+                    let rel_y = position.y - area.origin.y - chrome_top;
+                    if (0.0..list_h).contains(&rel_y) && self.row_at(rel_y) < self.display_count() {
+                        let row = self.row_at(rel_y);
+                        msgs.push(Box::new(Msg::Select(row)));
+                        self.menu_row_slot.set(self.row_value(row));
+                        self.menu_cell_slot.set(
+                            self.col_idx_at(*position)
+                                .and_then(|ci| self.cell_value(row, ci)),
+                        );
+                        let idx = if self.table_mode() { 0 } else { 1 };
+                        return self.row_menus[idx].event(event, area, msgs);
+                    }
+                    return EventResult::Ignored;
                 }
                 // 只认左键 (T15/P29): 原先不筛 button, 右键/中键与左键**同效**
-                // (选中行 / 开设置卡)。缺陷不在「右键没有菜单」—— 界面从未暗示
-                // 右键能做什么, 所以右键无反应不违第 3 问; 缺陷在**左键的语义被
-                // 一个没有任何 affordance 承诺的手势触发了**, 那是实打实的误导。
-                //
-                // 返回 `Ignored` 而不是 `Consumed`: 我们确实什么都没做, 不冒充
-                // 「已认领」; 顺带把右键事件留给应用层 —— 将来要加右键菜单
-                // (ROADMAP) 时这里不用再改一次。
+                // (选中行 / 开设置卡)。缺陷在**左键的语义被一个没有任何
+                // affordance 承诺的手势触发了**, 那是实打实的误导。行区右键已由
+                // 行菜单认领 (见上 —— P29 当年「把右键事件留给应用层」预留的
+                // 正是这一手); 其余区返回 `Ignored` 而不是 `Consumed`: 确实什么
+                // 都没做, 不冒充「已认领」。
                 // 附注: 框架的 `set_by_click` 在**任何**按下的都会跑
                 // (`handler.rs:973-977`), 右键也会按位置改焦点 —— 那是框架的
                 // 归属, 不属本项。
                 if *button != MouseButton::Left {
                     return EventResult::Ignored;
                 }
-                // 设置按钮点击 (S2)
-                if self.settings_btn_rect.get().contains(*position) {
-                    msgs.push(Box::new(Msg::OpenSettings));
-                    return EventResult::Consumed;
-                }
-                // 导出入口点击 (SPEC-v1x-export D7): 发入口消息 —— 门控/开格式菜单/
-                // 作业态变取消, 全在应用层 (Msg::ExportEntryClicked)。
-                if self.export_btn_rect.get().contains(*position) {
-                    msgs.push(Box::new(Msg::ExportEntryClicked));
-                    // 点穿防护 (评审 M4): 不 return 会落入「此处无行」, 后到的
-                    // Notice 覆盖守卫文案 (家族⑤次序陷阱) 且事件不被认领。
-                    return EventResult::Consumed;
-                }
-                // 命名会话入口 (D5): 门控/互斥全在应用层 (Msg::OpenSessionMenu)
-                if self.sessions_btn_rect.get().contains(*position) {
-                    msgs.push(Box::new(Msg::OpenSessionMenu));
-                    return EventResult::Consumed;
-                }
-                // 合并入口 (merge-timeline T4/D6): 门控/开弹层全在应用层
-                // (Msg::OpenMergeMenu), 与会话钮同规 (点穿防护同 return)。
-                if self.merge_btn_rect.get().contains(*position) {
-                    msgs.push(Box::new(Msg::OpenMergeMenu));
+                // 底栏四入口（设置 / 导出 / 会话 / 合并）：按下记 pressed 锚点，
+                // 区内抬起才发对应消息（拖出/离窗复位）。点穿防护同前（Consumed）。
+                if let Some(entry) = self.bottom_entry_at(*position) {
+                    self.bottom_pressed.set(Some(entry));
                     return EventResult::Consumed;
                 }
                 // 表头命中 (T3/T4, SPEC-v1x-table-column-config): 表头行内一律收口,
@@ -2925,7 +3347,7 @@ impl Widget for LogView {
                             self.header_press = Some((schema_idx, *position));
                         }
                         HeaderHit::ColsButton => {
-                            msgs.push(Box::new(Msg::OpenColMenu));
+                            self.pressed_cols_btn.set(true);
                         }
                         HeaderHit::Miss => {}
                     }
@@ -2977,28 +3399,12 @@ impl Widget for LogView {
                 // 点击误判成第 0 行。
                 if (0.0..list_h).contains(&rel_y) && self.row_at(rel_y) < self.display_count() {
                     let row = self.row_at(rel_y);
-                    // 行首 +/- 展开开关区 (左 20px, 表格模式); 其余点击选中
-                    // S2: 命中判定与绘制位置同源 (`expand_glyph_x` / `in_expand_glyph`)
+                    // 行首 chevron 展开开关区 (左 20px, 表格模式); 其余点击选中
+                    // S2: 命中判定与绘制位置同源 (`expand_icon_rect` / `in_expand_glyph`)
                     let in_glyph = self.in_expand_glyph(area, *position);
                     if in_glyph {
-                        // M3 (2026-09-14 实机 M0 P22): 表格**无 glyph 的行**点行首
-                        // 展开区照样发 `ToggleExpand` → 零反应。现在校验可展开性,
-                        // 不可展开则说清为什么。
-                        let file_line = self.line_at(row).0;
-                        let raw = self.file.as_ref().map(|f| f.line(file_line));
-                        let expandable = raw.as_ref().is_some_and(|r| {
-                            jsonl::parse_line(r)
-                                .as_ref()
-                                .is_some_and(jsonl::is_expandable)
-                        });
-                        if expandable {
-                            msgs.push(Box::new(Msg::ToggleExpand(row)));
-                        } else {
-                            msgs.push(Box::new(Msg::Notice(
-                                "本行无嵌套可展".into(),
-                                crate::NoticeKind::Warn,
-                            )));
-                        }
+                        // 按钮类语义：按下记锚点，区内抬起才切换/说明原因。
+                        self.pressed_expand.set(Some(row));
                     } else {
                         msgs.push(Box::new(Msg::Select(row)));
                         // 腿 E/T6: 合并视图先行分流 —— table_mode()/line_at 是单文件
@@ -3060,8 +3466,56 @@ impl Widget for LogView {
             Event::MouseInput {
                 pressed: false,
                 button: MouseButton::Left,
-                ..
+                position,
             } => {
+                // 底栏入口：区内抬起才发消息（与按下锚点同一入口），拖出/复位。
+                if let Some(entry) = self.bottom_pressed.get() {
+                    self.bottom_pressed.set(None);
+                    if self.bottom_entry_at(*position) == Some(entry) {
+                        msgs.push(Box::new(match entry {
+                            BottomEntry::Settings => Msg::OpenSettings,
+                            BottomEntry::Export => Msg::ExportEntryClicked,
+                            BottomEntry::Sessions => Msg::OpenSessionMenu,
+                            BottomEntry::Merge => Msg::OpenMergeMenu,
+                        }));
+                    }
+                    return EventResult::Consumed;
+                }
+                // 「列…」按钮：区内抬起才发 OpenColMenu（拖出复位）。
+                if self.pressed_cols_btn.get() {
+                    self.pressed_cols_btn.set(false);
+                    if self.table_mode()
+                        && matches!(self.header_hit_at(area, *position), HeaderHit::ColsButton)
+                    {
+                        msgs.push(Box::new(Msg::OpenColMenu));
+                    }
+                    return EventResult::Consumed;
+                }
+                // 行首展开标识：同一行 chevron 区内抬起才切换；不可展开行说清原因。
+                if let Some(prow) = self.pressed_expand.get() {
+                    self.pressed_expand.set(None);
+                    let rel_y = position.y - area.origin.y - chrome_top;
+                    let in_list = (0.0..list_h).contains(&rel_y);
+                    let same_row = in_list && self.row_at(rel_y) == prow;
+                    if same_row && self.in_expand_glyph(area, *position) {
+                        let file_line = self.line_at(prow).0;
+                        let raw = self.file.as_ref().map(|f| f.line(file_line));
+                        let expandable = raw.as_ref().is_some_and(|r| {
+                            jsonl::parse_line(r)
+                                .as_ref()
+                                .is_some_and(jsonl::is_expandable)
+                        });
+                        if expandable {
+                            msgs.push(Box::new(Msg::ToggleExpand(prow)));
+                        } else {
+                            msgs.push(Box::new(Msg::Notice(
+                                "本行无嵌套可展".into(),
+                                crate::NoticeKind::Warn,
+                            )));
+                        }
+                    }
+                    return EventResult::Consumed;
+                }
                 // T4: 表头手势落点 (列宽提交/换位/单击无动作) —— 状态机独立,
                 // 先于滚动条/选区收口 (T17「互不污染」同纪律)。
                 if self.header_gesture_active() {
@@ -3194,6 +3648,18 @@ impl Widget for LogView {
     }
 
     /// 持焦 = 接入框架焦点剪贴板链路 (Ctrl+C → Event::Copy → selected_text)。
+    /// 行右键菜单露出给根派发 (SPEC-ui-context-menus): `paint_popups` /
+    /// `dispatch_popup_event` / `dispatch_popup_key` 全走 `children()` 递归 ——
+    /// 藏在字段里只要露出即被找到, 键盘导航/点外收起/浮层绘制零额外接线。
+    /// 菜单条目不在焦点链 (框架明示), `hit_area` 默认 None, 零干扰面。
+    fn children(&self) -> &[Node] {
+        &self.row_menus
+    }
+
+    fn children_mut(&mut self) -> &mut [Node] {
+        &mut self.row_menus
+    }
+
     /// 持焦后未消费的键经 `App::propagate_unhandled_keys` 回退应用层,
     /// 应用级导航 (j/k/翻页/`/`/b) 不失灵 (danqing T1 opt-in, LogApp 已开启)。
     fn focusable(&self) -> bool {
@@ -3229,7 +3695,20 @@ impl Widget for LogView {
     /// 「只有条上/标识上才手型」只能靠 `CursorMoved` 缓存的位置 (`hover_bar` /
     /// `hover_expand`) 判断。框架每帧重算光标, 与那两份缓存同频, 不会用到过期位置。
     fn cursor_icon(&self) -> Option<CursorIcon> {
-        if self.hover_bar.get().is_some() || self.hover_expand.get() {
+        if self.hover_handle.get().is_some()
+            || self.col_w_drag.get().is_some()
+            || self.col_move_drag.get().is_some()
+        {
+            return Some(CursorIcon::EwResize);
+        }
+        if self.hover_bar.get().is_some()
+            || self.hover_expand.get()
+            || self.pressed_expand.get().is_some()
+            || self.hover_cols_btn.get()
+            || self.pressed_cols_btn.get()
+            || self.bottom_hover.get().is_some()
+            || self.bottom_pressed.get().is_some()
+        {
             Some(CursorIcon::Pointer)
         } else {
             None
@@ -3271,17 +3750,7 @@ impl Widget for LogView {
                 let (row, col_idx) = self.selected_cell?;
                 self.cell_value(row, col_idx)
             }
-            CopySource::Row => {
-                let (line_no, sub_off) = self.line_at(self.selected);
-                if sub_off > 0 {
-                    self.sub_rows
-                        .get(&line_no)
-                        .and_then(|v| v.get(sub_off - 1))
-                        .map(sub_row_text)
-                } else {
-                    Some(self.file.as_ref()?.line_lossy(line_no).into_owned())
-                }
-            }
+            CopySource::Row => self.row_value(self.selected),
         }
     }
 }
@@ -3333,7 +3802,7 @@ fn search_placeholder_text(query: &str) -> String {
 /// 复制来源的三级 (T18)。与 [`LogView::copy_source`] 一一对应 ——
 /// `selected_text` 取文本、回执取说明, 两条路读的是同一个判定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CopySource {
+pub(crate) enum CopySource {
     /// 文本选区, 跨 `rows` 个显示行。
     Text { rows: u64 },
     /// 单元格选中 (表格模式)。
@@ -3346,7 +3815,7 @@ enum CopySource {
 ///
 /// 中性色走 M3 的 notice 通道 (与警示色分开); 说「复制了什么」而不只是「已复制」——
 /// 三级来源对用户的含义完全不同 (一段选区 / 一格 / 一整行)。
-fn copy_receipt(src: CopySource) -> String {
+pub(crate) fn copy_receipt(src: CopySource) -> String {
     match src {
         CopySource::Text { rows } => format!("已复制选区 {rows} 行"),
         CopySource::Cell => "已复制单元格".to_string(),
@@ -3406,8 +3875,12 @@ pub(crate) struct Bar {
     fields_btn_rect: std::cell::Cell<Rect>,
     /// 「字段…」hover (自绘变色, D8 同款发现性)。
     fields_hover: std::cell::Cell<bool>,
+    /// 「字段…」pressed 锚点（左键按下 → release-inside 才发 OpenPicker）。
+    fields_pressed: std::cell::Cell<bool>,
     /// 「字段…」让位宽 (paint 先测后存; `hint_reserved` 同纪律)。
     fields_reserved: std::cell::Cell<f32>,
+    /// 最近一帧的绝对区域 (paint 缓存; `hit_area` 供框架探测手型/焦点)。
+    area: std::cell::Cell<Rect>,
 }
 
 impl Bar {
@@ -3430,7 +3903,9 @@ impl Bar {
             has_schema: false,
             fields_btn_rect: std::cell::Cell::new(Rect::default()),
             fields_hover: std::cell::Cell::new(false),
+            fields_pressed: std::cell::Cell::new(false),
             fields_reserved: std::cell::Cell::new(0.0),
+            area: std::cell::Cell::new(Rect::default()),
         }
     }
 
@@ -3649,7 +4124,12 @@ impl Widget for Bar {
     }
 
     fn paint(&self, area: Rect, rects: &mut RectBatch, texts: &mut TextBatch) {
+        self.area.set(area);
         if self.active == ActiveBar::Hidden {
+            // 隐藏态清掉按钮命中与 hover/pressed，防切模式后残留手型/按压态。
+            self.fields_btn_rect.set(Rect::default());
+            self.fields_hover.set(false);
+            self.fields_pressed.set(false);
             return;
         }
         let th = self.theme.theme();
@@ -3686,7 +4166,7 @@ impl Widget for Bar {
         // 「字段…」按钮 (T2/D1): 过滤行 + schema 在手才出 (`.log` 不出 —— 判据 6);
         // 宽度**先测后存**, input_area 同帧让位 (hint 同纪律)。
         let fields_w = if self.active == ActiveBar::Filter && self.has_schema {
-            let w = texts.measure(FIELDS_BTN_LABEL, FONT_SIZE);
+            let w = INLINE_ICON_SIZE + INLINE_ICON_GAP + texts.measure(FIELDS_BTN_LABEL, FONT_SIZE);
             self.fields_reserved.set(w + BAR_LABEL_GAP);
             w
         } else {
@@ -3722,18 +4202,47 @@ impl Widget for Bar {
         }
 
         if fields_w > 0.0 {
-            // 右对齐: 尾端贴栏右内边距 (与让位同源); hover 换 accent (发现性)。
+            // 右对齐: 尾端贴栏右内边距 (与让位同源); 图标 Filter 12px + 4px +
+            // 文本；hover/pressed 圆角底 + 变色 + 手型。
             let bx = area.origin.x + area.size.width - BAR_PAD_X - fields_w;
+            let pressed = self.fields_pressed.get();
+            let hovered = self.fields_hover.get();
+            if pressed || hovered {
+                let bg = if pressed {
+                    crate::ui_kit::pressed_bg(&th)
+                } else {
+                    crate::ui_kit::hover_bg(&th)
+                };
+                rects.push_rect(
+                    Rect::from_xywh(
+                        bx - 4.0,
+                        area.origin.y + 2.0,
+                        fields_w + 8.0,
+                        FILTER_BAR_H - 4.0,
+                    ),
+                    bg,
+                    4.0,
+                );
+            }
+            let color = if pressed || hovered {
+                th.accent()
+            } else {
+                th.text_secondary()
+            };
+            let icon_y = area.origin.y + (FILTER_BAR_H - INLINE_ICON_SIZE) / 2.0;
+            crate::ui_kit::paint_icon(
+                rects,
+                texts,
+                IconKind::Filter,
+                Rect::from_xywh(bx, icon_y, INLINE_ICON_SIZE, INLINE_ICON_SIZE),
+                color,
+            );
             texts.push_text(
                 FIELDS_BTN_LABEL,
-                bx,
+                bx + INLINE_ICON_SIZE + INLINE_ICON_GAP,
                 baseline,
                 FONT_SIZE,
-                if self.fields_hover.get() {
-                    th.accent()
-                } else {
-                    th.text_secondary()
-                },
+                color,
             );
             self.fields_btn_rect.set(Rect::from_xywh(
                 bx - 4.0,
@@ -3743,6 +4252,10 @@ impl Widget for Bar {
             ));
         } else {
             self.fields_btn_rect.set(Rect::default());
+            // 按钮消失（.log / 非过滤态 / 无 schema）: 同步清 hover/pressed，
+            // 防旧手型残留在不可点的过滤栏上。
+            self.fields_hover.set(false);
+            self.fields_pressed.set(false);
         }
         if hint_w > 0.0 {
             // 右对齐推 x: 提示尾端贴「字段…」左缘 (无按钮则贴栏右内边距),
@@ -3770,18 +4283,24 @@ impl Widget for Bar {
     }
 
     fn event(&mut self, event: &Event, area: Rect, msgs: &mut MsgQueue) -> EventResult {
+        self.area.set(area);
         let active = self.active;
         if active == ActiveBar::Hidden {
             return EventResult::Ignored;
         }
         // 「字段…」按钮 (T2/D1): 命中优先于输入转发, 只认左键 (P29);
-        // hover 经 CursorMoved 缓存 (自绘变色), 离窗不粘 (评审 Nit)。
+        // hover/pressed 经事件缓存（自绘状态底），离窗不粘；按下记锚点、
+        // 区内抬起才发 OpenPicker。
         if let Event::CursorMoved(p) = event {
-            self.fields_hover
-                .set(self.fields_btn_rect.get().contains(*p));
+            let inside = self.fields_btn_rect.get().contains(*p);
+            self.fields_hover.set(inside);
+            if !inside {
+                self.fields_pressed.set(false);
+            }
         }
         if let Event::CursorLeft = event {
             self.fields_hover.set(false);
+            self.fields_pressed.set(false);
         }
         if let Event::MouseInput {
             button: MouseButton::Left,
@@ -3791,9 +4310,23 @@ impl Widget for Bar {
         } = event
         {
             if self.fields_btn_rect.get().contains(*position) {
-                msgs.push(Box::new(Msg::OpenPicker));
+                self.fields_pressed.set(true);
                 return EventResult::Consumed;
             }
+        }
+        if let Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position,
+            ..
+        } = event
+            && self.fields_pressed.get()
+        {
+            self.fields_pressed.set(false);
+            if self.fields_btn_rect.get().contains(*position) {
+                msgs.push(Box::new(Msg::OpenPicker));
+            }
+            return EventResult::Consumed;
         }
         // 拦截 Enter/Esc/PageUp/PageDown: Enter=应用, Esc=关闭/清除, Page=滚动 (栏聚焦时导航仍可用)。
         if let Event::Key {
@@ -3845,13 +4378,28 @@ impl Widget for Bar {
         self.active_input().and_then(|t| t.selected_text())
     }
 
+    /// 命中区域 = 整条过滤/搜索栏 (含「字段…」按钮): 框架只探测 `hit_area`
+    /// 命中节点的 `cursor_icon`, 仅转发输入框会让「字段…」永远拿不到手型。
     fn hit_area(&self) -> Option<Rect> {
-        self.active_input().and_then(|t| t.hit_area())
+        if self.active == ActiveBar::Hidden {
+            return None;
+        }
+        crate::ui_kit::hit_rect(self.area.get())
     }
 
     fn reset_focus(&mut self) {
         self.filter_ti.reset_focus();
         self.search_ti.reset_focus();
+    }
+
+    fn cursor_icon(&self) -> Option<CursorIcon> {
+        if self.active != ActiveBar::Hidden
+            && (self.fields_hover.get() || self.fields_pressed.get())
+        {
+            Some(CursorIcon::Pointer)
+        } else {
+            None
+        }
     }
 }
 
@@ -4274,16 +4822,22 @@ mod tests {
         let (mut v, path) = cell_fixture("m3-p22");
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         // 行 1 = `{"level":"INFO"}`, 无嵌套 → 不可展开
-        let ev = Event::MouseInput {
-            button: MouseButton::Left,
-            pressed: true,
-            position: Point::new(
-                LogView::expand_glyph_x(area) + 2.0,
-                HEADER_H + ROW_HEIGHT + 5.0,
-            ),
-        };
+        let p = Point::new(
+            expand_icon_rect(area, HEADER_H + ROW_HEIGHT).origin.x + 4.0,
+            HEADER_H + ROW_HEIGHT + 8.0,
+        );
         let mut msgs = danqing::widget::MsgQueue::new();
-        v.event(&ev, area, &mut msgs);
+        for pressed in [true, false] {
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                area,
+                &mut msgs,
+            );
+        }
         assert!(
             !msgs
                 .iter()
@@ -4295,29 +4849,11 @@ mod tests {
     }
 
     /// P3 回归锁 (2026-09-15 用户实机报「点行首 `+/−`, hover 没有 UI 反馈,
-    /// 展开之后 `-` 没有显示」)。**两个缺陷一起钉**:
-    ///
-    /// ① **展开后标识不显示** —— 原先写的是 `−` (U+2212), 不在内嵌 GB2312 子集里,
-    ///    是 0×0 空字形, **静默不画也不报错**。产品侧够不着框架的字体探针, 故守卫
-    ///    钉一条更强的约束: **只许 ASCII**。U+2212 一旦写回来, 这条立刻红。
-    /// ② **可点却无 hover 指示** —— 悬停时须换 `accent` 色。
+    /// 展开之后 `-` 没有显示」)。现展开标识换 `ChevronRight/Down` 掩码后，
+    /// 继承的是 **hover 变色** 与「只认最左展开列」两半判据。
     #[test]
-    fn expand_glyph_is_ascii_and_lights_up_on_hover() {
-        // ① 字符集约束
-        for g in [GLYPH_COLLAPSED, GLYPH_EXPANDED] {
-            assert!(
-                g.is_ascii(),
-                "展开标识 {g:?} 非 ASCII —— 内嵌子集里没有它, 会被静默画成 0×0"
-            );
-        }
-        // **反向对照**: 证明上面那条断言真分得开 —— `−`(U+2212) 与 `-`(U+002D)
-        // 肉眼几乎一样, 这正是它一路活到实机才被发现的原因。
-        assert!(
-            !'−'.is_ascii(),
-            "U+2212 必须判为非 ASCII, 否则上面那条形同虚设"
-        );
-
-        // ② hover: 一行**真嵌套** (可展开, 画 `+`) + 一行叶子 (不画 glyph)
+    fn expand_glyph_lights_up_on_hover_only_in_expand_column() {
+        // hover: 一行**真嵌套** (可展开, 画 chevron) + 一行叶子 (不画 glyph)
         let path =
             std::env::temp_dir().join(format!("danqing-log-p3-{}.jsonl", std::process::id()));
         std::fs::write(
@@ -4340,7 +4876,7 @@ mod tests {
         }));
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         let accent = lin(v.theme.theme().accent());
-        let accent_glyphs = |v: &mut LogView| {
+        let accent_instances = |v: &mut LogView| {
             let mut texts = TextBatch::new();
             let mut rects = RectBatch::new();
             v.paint(area, &mut rects, &mut texts);
@@ -4351,20 +4887,20 @@ mod tests {
                 .count()
         };
 
-        let cold = accent_glyphs(&mut v);
+        let cold = accent_instances(&mut v);
         // 指针落在第 0 行 (可展开) 的展开列里
         v.hover_expand.set(true);
         v.hover_row.set(0);
         assert_eq!(
-            accent_glyphs(&mut v),
+            accent_instances(&mut v),
             cold + 1,
-            "悬停展开标识须**恰好多一个** accent 字形 —— A/B: 摘掉 `hot` 判断, 这条必红"
+            "悬停展开标识须**恰好多一个** accent 实例 —— A/B: 摘掉 `hot` 判断, 这条必红"
         );
 
         // **反向对照**: 指针在展开列之外 (行文本上) 不得点亮标识 —— 否则那是
         // 另一条假反馈 (标识可点、行文本不可点, 两者不能共用一个 hover 信号)
         v.hover_expand.set(false);
-        assert_eq!(accent_glyphs(&mut v), cold, "不在展开列上就不得点亮标识");
+        assert_eq!(accent_instances(&mut v), cold, "不在展开列上就不得点亮标识");
         std::fs::remove_file(&path).ok();
     }
 
@@ -4433,6 +4969,779 @@ mod tests {
         let info = glyph_count(&mut v);
         let n = info_text.chars().filter(|c| !c.is_whitespace()).count();
         assert_eq!(info, base + n, "Info 留底栏: 字形增量须恰为文案字形数");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// T0 探针 (SPEC-live-tail-follow): 短文件落底形态**记录锁** —— 10 行文件、
+    /// `top = count−1` 时真画一遍, 记录「末行独占第一行槽、下方留白」的既有形态
+    /// (滚动几何两界模型的产物: `first = top_row.floor()` 不做贴底钳制, 见
+    /// `paint` 行绘制起点; spec 实现记)。**只记录不动手** —— plan R1 触发器:
+    /// 触发器已兑现 (SPEC-bottom-clamp D2): **形态保留** —— paint 不夹 first
+    /// (D5 不动), 钳在源 (app 不再产生 `count−1` 的落底 top); 本锁转 view 层表征。
+    /// A/B: 把 `top = 9.0` 改 0.0 跑第二支必红 (对照段同款断言), 形态确非空转。
+    #[test]
+    fn short_file_lands_with_tail_row_at_top_slot_recording_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-probe-topslot-{}.log",
+            std::process::id()
+        ));
+        let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        /// 列表区内「有字形的行槽」集合 (槽 = (y − rows_top) ÷ ROW_HEIGHT 取整)。
+        /// 行号栏与行文本同槽, 一并计入; 状态栏/表头在列表区外, 天然排除。
+        fn glyph_slots(path: &std::path::Path, top: f64) -> std::collections::BTreeSet<u64> {
+            let mut v = LogView::new();
+            v.file = Some(Arc::new(LogFile::open(path).unwrap()));
+            v.has_file = true;
+            v.focused = true;
+            v.top_row = top;
+            let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+            let (rows_top, list_h) = list_geom(&v, area);
+            let mut texts = TextBatch::new();
+            let mut rects = RectBatch::new();
+            v.paint(area, &mut rects, &mut texts);
+            let mut slots = std::collections::BTreeSet::new();
+            for (a, b, c) in texts.glyph_clips() {
+                let y = a[1].min(b[1]).min(c[1]);
+                if y >= rows_top && y < rows_top + list_h {
+                    slots.insert(((y - rows_top) / ROW_HEIGHT).floor() as u64);
+                }
+            }
+            slots
+        }
+
+        // 对照: top=0 十行全画满十个槽 —— 证明槽位统计真在数行, 不是恒空集。
+        let at_zero = glyph_slots(&path, 0.0);
+        assert_eq!(
+            at_zero,
+            (0..10).collect::<std::collections::BTreeSet<_>>(),
+            "对照: top=0 须十行占满槽 0..9"
+        );
+        // 记录: 落底 (top=count−1) = 末行独占第一槽, 下方 9 槽全空。
+        let at_end = glyph_slots(&path, 9.0);
+        assert_eq!(
+            at_end,
+            [0u64]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "记录形态: 落底 = 末行顶到第一行槽 + 下方留白 (既有滚动模型, 非本批引入)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// SPEC-bottom-clamp D1: paint 每帧把可见行数写入探针 (真画一遍) —— 探针值
+    /// 必须等于 `list_geom` 推导的**毫行定点** `round(list_h/ROW_HEIGHT ×1000)`,
+    /// 且与滚动条几何底同式 (两界合并: 拖到条底 = 内容贴底, 无半行留白)。
+    /// A/B: 摘 paint 的 store → 探针恒 1 (初值未写) → 精确红。
+    #[test]
+    fn paint_reports_visible_rows_to_probe() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-probe-visible-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"line 0\n").unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(Arc::clone(&probe));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let expected = (((list_h / ROW_HEIGHT) * 1000.0).round() as u32).max(1000);
+        assert!(expected > 1000, "夹具视口须容纳多行 (前置): {expected}");
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert_eq!(
+            probe.load(Ordering::Relaxed),
+            expected,
+            "探针值 = 可见行数毫行定点 (与行绘制同源, 真画一遍)"
+        );
+        // 两界合并: 滚动条几何底 == app 口径 `count − 探针/1000` (半行以内)。
+        let sb = super::v_scroll(area, rows_top, list_h, 100, 0.0).unwrap();
+        let bar_bottom = sb.top_row_at(sb.track_top + sb.span);
+        let app_like_max = 100.0 - f64::from(expected) / 1000.0;
+        assert!(
+            (bar_bottom - app_like_max).abs() < 1e-3,
+            "两界合并: 条底 {bar_bottom} vs app 口径 {app_like_max}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 找出指定色且满足谓词的实例矩形 —— 色比对公式**单点** (原三份同形收口):
+    /// instance_colors 是 linear 口径 (toast `paints_color` 先例), Color 比对前
+    /// 先过 `srgb_to_linear`, 否则比的是两个色彩空间。
+    fn find_color_rect(rects: &RectBatch, c: Color, pred: impl Fn(&Rect) -> bool) -> Option<Rect> {
+        let want = [
+            danqing::srgb_to_linear(c.r),
+            danqing::srgb_to_linear(c.g),
+            danqing::srgb_to_linear(c.b),
+            c.a,
+        ];
+        rects
+            .instance_rects()
+            .iter()
+            .zip(rects.instance_colors().iter())
+            .find(|(r, got)| {
+                pred(r)
+                    && got
+                        .iter()
+                        .zip(want.iter())
+                        .all(|(x, y)| (x - y).abs() < 1e-3)
+            })
+            .map(|(r, _)| *r)
+    }
+
+    fn paints_color_at(rects: &RectBatch, c: Color, pred: impl Fn(&Rect) -> bool) -> bool {
+        find_color_rect(rects, c, pred).is_some()
+    }
+
+    /// 空态接线锁 (SPEC-ui-empty-state N1): 无参启动出 EmptyState 欢迎 ——
+    /// **动作钮 accent 底**是组件独有签名 (旧自绘两行零矩形, A/B 换回自绘即红)。
+    #[test]
+    fn welcome_empty_state_replaces_hand_drawn_lines() {
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(probe);
+        let app = crate::LogApp::new_empty();
+        v.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let mut texts = TextBatch::new();
+        // EmptyState 几何缓存在自身 layout —— 真画前必先 layout (框架每帧
+        // sync→layout→paint 本就如此, 直调 paint 的测试要补齐这步)。
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let in_list = |r: &Rect| r.origin.y >= rows_top && r.origin.y < rows_top + list_h;
+        assert!(
+            paints_color_at(&rects, app.theme.theme().accent(), in_list),
+            "欢迎空态的动作钮 accent 底必须画出 (EmptyState 接线签名; 旧自绘两行零矩形)"
+        );
+        assert!(
+            texts.glyph_clips().count() >= 8,
+            "标题/说明/钮文字形须真画出 (直方图消失教训: 没画过的组件测试看不见)"
+        );
+    }
+
+    /// 空态条件锁 (N2): 过滤 0 命中出「无匹配结果」, 有命中/无过滤不出。
+    /// A/B: 摘 `filtered.is_some() && count == 0` 判据即红。
+    #[test]
+    fn no_match_empty_state_only_when_result_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-empty-nomatch-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"line 0\nline 1\n").unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(probe);
+        let mut app = crate::LogApp::new_empty();
+        app.file = Arc::new(LogFile::open(&path).unwrap());
+        app.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let in_list = {
+            let (rows_top, list_h) = list_geom(&v, area);
+            move |r: &Rect| r.origin.y >= rows_top && r.origin.y < rows_top + list_h
+        };
+        let accent = app.theme.theme().accent();
+
+        // 过滤空命中 → 空态出
+        app.filtered = Some(Arc::new(vec![]));
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            paints_color_at(&rects, accent, in_list),
+            "过滤 0 命中须出「无匹配结果」空态 (动作钮 accent 底为签名)"
+        );
+
+        // 有命中 → 空态不出
+        app.filtered = Some(Arc::new(vec![0, 1]));
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            !paints_color_at(&rects, accent, in_list),
+            "有命中不该出空态"
+        );
+
+        // 无过滤 (全量) → 空态不出
+        app.filtered = None;
+        v.sync(&app);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            !paints_color_at(&rects, accent, in_list),
+            "无过滤不该出空态"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 动作钮镜像锁 (Q1): N1 钮 → `Msg::PickLogFile` (镜像 Ctrl+O 同路;
+    /// 对话框在臂内开, 测试不触真实桌面), N2 钮 → 既有 `Msg::ClearFilter`
+    /// (histogram「清除筛选」同路, 零新能力)。A/B: 摘任一动作即红。
+    #[test]
+    fn empty_state_actions_emit_existing_msgs() {
+        let app = crate::LogApp::new_empty();
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+
+        let mut welcome = welcome_empty_state();
+        welcome.sync(&app);
+        let mut texts = TextBatch::new();
+        let sz = welcome.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        welcome.paint(Rect::new(Point::ZERO, sz), &mut rects, &mut texts);
+        let accent = app.theme.theme().accent();
+        let btn = find_color_rect(&rects, accent, |r| r.size.width > 1.0).unwrap_or_else(|| {
+            panic!(
+                "欢迎空态动作钮须画出 accent 底 (前置); 探针 rects={:?}",
+                rects.instance_rects()
+            )
+        });
+        let mut msgs = MsgQueue::new();
+        // 框架 Button = 「按下并原地抬起」触发 (button.rs 契约): 压下 + 抬起两投。
+        let press = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        let release = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        welcome.event(&press, area, &mut msgs);
+        welcome.event(&release, area, &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::PickLogFile))),
+            "「打开文件…」须产出 Msg::PickLogFile (Ctrl+O 同路镜像)"
+        );
+
+        let mut no_match = no_match_empty_state();
+        no_match.sync(&app);
+        let mut texts = TextBatch::new();
+        let sz = no_match.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        no_match.paint(Rect::new(Point::ZERO, sz), &mut rects, &mut texts);
+        let btn = find_color_rect(&rects, accent, |r| r.size.width > 1.0)
+            .expect("无匹配空态动作钮须画出 accent 底 (前置)");
+        let mut msgs = MsgQueue::new();
+        let press = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: true,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        let release = Event::MouseInput {
+            button: MouseButton::Left,
+            pressed: false,
+            position: Point::new(
+                btn.origin.x + btn.size.width / 2.0,
+                btn.origin.y + btn.size.height / 2.0,
+            ),
+        };
+        no_match.event(&press, area, &mut msgs);
+        no_match.event(&release, area, &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ClearFilter))),
+            "「清除筛选」须产出既有 Msg::ClearFilter (零新能力)"
+        );
+    }
+
+    // ---- context-menus (SPEC-ui-context-menus) ----
+
+    /// 菜单键盘投递 (dispatch_popup_key 同语义): ↑↓/Enter 直达持有者。
+    fn menu_key(view: &mut LogView, idx: usize, key: Key, msgs: &mut MsgQueue) {
+        let area = view.children()[idx].popup_area().expect("菜单须已展开");
+        view.children_mut()[idx].event(
+            &Event::Key {
+                key,
+                pressed: true,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            area,
+            msgs,
+        );
+    }
+
+    fn menu_fixture(content: &[u8], suffix: &str) -> (std::path::PathBuf, LogView) {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-menu-{suffix}-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, content).unwrap();
+        let mut v = LogView::with_viewport(Arc::new(AtomicU32::new(1)));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        (path, v)
+    }
+
+    /// 验收裁改锁 (2026-12-15 用户裁「去掉表头右键入口」): 表头右键不得开
+    /// 列管理、也不得越界弹行菜单 (表头区 rel_y < 0 自然落 Ignored)。A/B:
+    /// 恢复旧表头右键分支即红。
+    #[test]
+    fn header_right_click_opens_no_menu() {
+        use crate::jsonl::{Column, Schema};
+        let (path, mut v) = menu_fixture(b"a,b\n1,2\n", "header");
+        v.mode = ViewMode::Table;
+        v.schema = Some(std::sync::Arc::new(Schema {
+            columns: ["a", "b"]
+                .iter()
+                .map(|n| Column {
+                    name: (*n).to_string(),
+                    width_chars: 4,
+                })
+                .collect(),
+        }));
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let mut msgs = MsgQueue::new();
+        let result = v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(400.0, area.origin.y + 10.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
+            "表头右键入口已去掉: 不得再产 OpenColMenu"
+        );
+        assert!(
+            msgs.is_empty(),
+            "表头右键不得顺带产 Select 等副作用 (只认行区): {msgs:?}"
+        );
+        assert_eq!(result, EventResult::Ignored, "表头右键什么都没做");
+        assert!(
+            v.children()[0].popup_area().is_none() && v.children()[1].popup_area().is_none(),
+            "表头右键不得弹行菜单 (行菜单只认列表区)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 红线锁: 右键不干扰左键手势 —— 只动 `selected` 指针 (Msg::Select), 不造
+    /// 文本选区、不产左键动作; 事后左键点选照常。A/B: 右键误接左键分流即红。
+    #[test]
+    fn right_click_does_not_disturb_left_gestures() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\n", "gestures");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+
+        // 右键行 2: 恰一条 Select(2) + 菜单开; 不造文本选区
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 2.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(2)))),
+            "右键行 2 须选中命中行 (菜单目标 = 右键行)"
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "右键只许产 Select, 产了别的就是左键语义被右键触发 (P29 红线)"
+        );
+        assert!(v.selection.is_none(), "右键不许造文本选区");
+        assert!(
+            v.children()[1].popup_area().is_some(),
+            "行区右键须弹出菜单 (原始模式 = 索引 1 菜单)"
+        );
+
+        // 事后左键点选行 0 照常
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(0)))),
+            "左键点选在右键之后须照常"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 实机回归锁 (2026-12-15 验收): 行菜单必须有可绘几何 —— `LogView::layout`
+    /// 须布局 `row_menus` (`menu_size` / 条目行几何只在 `ContextMenu::layout`
+    /// 里算)。此前冒烟锁只断言 `popup_area().is_some()`, 零尺寸 Rect 照样
+    /// `Some` = 屏上什么都不画、条目点击也命中不了。A/B: 摘掉 LogView::layout
+    /// 里的菜单布局即红。
+    #[test]
+    fn row_menu_popup_has_geometry_and_is_clickable_after_log_view_layout() {
+        let (path, mut v) = menu_fixture(b"line zero\nline one\n", "geometry");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        assert!(
+            popup.size.width > 0.0 && popup.size.height > 0.0,
+            "菜单弹层必须有真实尺寸 (布局缺席时 menu_size 恒 0 = 屏上画不出来): {popup:?}"
+        );
+        // 首条「复制行」可点命中 (行 0 顶 = 弹层顶, 行高 36)
+        let click = Point::new(popup.origin.x + 20.0, popup.origin.y + 10.0);
+        let mut msgs = MsgQueue::new();
+        v.children_mut()[1].event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: click,
+            },
+            popup,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Row, text }) if text == "line zero"
+            )),
+            "菜单首条须可命中并产出既有复制消息"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 双主题回归锁: 行菜单颜色随 `LogApp` 主题流动 (`bind_theme` + LogView::sync
+    /// 转发到菜单子节点)。A/B: 摘 sync 转发或摘 bind_theme 即红 (暗色下仍出浅色底)。
+    #[test]
+    fn row_menu_follows_app_theme() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-menu-theme-{}.log", std::process::id()));
+        std::fs::write(&path, b"line zero\n").unwrap();
+        let mut app = crate::LogApp::new_empty();
+        app.file = Arc::new(LogFile::open(&path).unwrap());
+        app.has_file = true;
+        app.theme = crate::config::AppTheme::Dark;
+        let mut v = LogView::with_viewport(Arc::new(AtomicU32::new(1)));
+        v.sync(&app);
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.children()[1].paint_popup(popup, &mut rects, &mut texts);
+        assert!(
+            paints_color_at(&rects, app.theme.theme().background(), |_| true),
+            "暗色主题下行菜单底须用暗色 background (bind_theme + sync 同达)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 实机回归锁 (2026-12-15 验收): 右键菜单展开时 CursorMoved 只喂菜单
+    /// hover, 不得同时按屏下坐标点亮表格行 hover (两套 hover 同时亮 = 命中
+    /// 混淆)。菜单收到 hover 仍须生效 (Enter 激活被高亮条目)。A/B: 摘掉
+    /// 展开期 hover 短路即红 (`hover_row` 变成 1)。
+    #[test]
+    fn open_row_menu_suppresses_underlying_row_hover() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\nline 3\n", "hover-mask");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        let popup = v.children()[1].popup_area().expect("右键须展开原始菜单");
+        // 移到菜单第二项 (屏下对应表格行 1): 弹层内 hover 高亮照常, 底层行 hover 必须静默
+        let over_menu = Point::new(
+            popup.origin.x + 20.0,
+            popup.origin.y + popup.size.height - 10.0,
+        );
+        let mut msgs = MsgQueue::new();
+        v.event(&Event::CursorMoved(over_menu), area, &mut msgs);
+        assert_eq!(
+            v.hover_row.get(),
+            u64::MAX,
+            "菜单展开期间底层表格行 hover 不得被同时点亮"
+        );
+        // 菜单自身 hover 仍生效: Enter 激活被高亮项 (第二项 = 夹/去书签)
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleBookmark))),
+            "菜单内 hover 高亮须照常, Enter 激活应产出 ToggleBookmark"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 镜像锁: 行菜单复制条目随信的值 = 既有构造点产物逐字节
+    /// (`row_value`/`cell_value`), 且目标 = 右键行。A/B: 备值换手搓即红。
+    #[test]
+    fn row_menu_copy_items_carry_same_values() {
+        let (path, mut v) = menu_fixture(b"line zero\nline one\n", "copy");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 1.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        // 备值 = 唯一构造点产物 (逐字节)
+        let want = v.row_value(1).expect("行 1 有值");
+        assert_eq!(
+            v.menu_row_slot.take(),
+            Some(want.clone()),
+            "右键备值必须是 row_value() 原产物"
+        );
+        v.menu_row_slot.set(Some(want.clone())); // 归还 (take 走了)
+        // 点「复制行」(原始菜单条目 0: 键盘 ↑↓/Enter 同路, 免像素几何)
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Row, text }) if *text == want
+            )),
+            "「复制行」须随信 row_value() 原产物 (含来源 Row)"
+        );
+
+        // 表格模式格腿: 右键格 → 「复制单元格值」随信 cell_value() 原产物
+        use crate::jsonl::{Column, Schema};
+        let (path2, mut vt) = menu_fixture(b"{\"a\":\"x\",\"b\":\"y\"}\n", "copycell");
+        vt.mode = ViewMode::Table;
+        vt.schema = Some(std::sync::Arc::new(Schema {
+            columns: ["a", "b"]
+                .iter()
+                .map(|n| Column {
+                    name: (*n).to_string(),
+                    width_chars: 4,
+                })
+                .collect(),
+        }));
+        let chrome_top = vt.chrome_top();
+        let mut texts = TextBatch::new();
+        vt.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        vt.paint(area, &mut rects, &mut texts); // col_spans 随 paint 填缓存
+        // 命中点取列区间中点 (与 col_spans 同口径, 免猜列宽)
+        let (cx, hit_y) = {
+            let spans = vt.col_spans.borrow();
+            let (x0, x1, _) = spans.first().expect("paint 须填列区间缓存");
+            ((x0 + x1) / 2.0, area.origin.y + chrome_top + 4.0)
+        };
+        let mut msgs = MsgQueue::new();
+        vt.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(cx, hit_y),
+            },
+            area,
+            &mut msgs,
+        );
+        let cell = vt
+            .col_idx_at(Point::new(cx, hit_y))
+            .and_then(|ci| vt.cell_value(0, ci))
+            .expect("右键点位须命中某格");
+        assert_eq!(
+            vt.menu_cell_slot.take(),
+            Some(cell.clone()),
+            "格备值必须是 cell_value() 原产物"
+        );
+        vt.menu_cell_slot.set(Some(cell.clone()));
+        // 表格菜单条目: 复制行 / 复制单元格值 / —— / 夹·去书签 → ↓↓ 到第二目
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut vt, 0, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut vt, 0, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut vt, 0, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m.downcast_ref::<Msg>(),
+                Some(Msg::CopyToClipboard { source: CopySource::Cell, text }) if *text == cell
+            )),
+            "「复制单元格值」须随信 cell_value() 原产物 (含来源 Cell)"
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&path2).ok();
+    }
+
+    /// 镜像锁: 「夹 / 去书签」目标 = 右键行 (Select 先行), 且走既有
+    /// `Msg::ToggleBookmark` (`b` 键同路)。A/B: 不选中即红。
+    #[test]
+    fn row_menu_bookmark_targets_right_clicked_row() {
+        let (path, mut v) = menu_fixture(b"line 0\nline 1\nline 2\n", "mark");
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let chrome_top = v.chrome_top();
+        let mut texts = TextBatch::new();
+        v.layout(Constraints::loose(Size::new(800.0, 600.0)), &mut texts);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Right,
+                pressed: true,
+                position: Point::new(300.0, area.origin.y + chrome_top + 2.0 * ROW_HEIGHT + 4.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::Select(2)))),
+            "前置: 右键行 2 先选中"
+        );
+        // 原始菜单条目: 复制行 / —— / 夹·去书签 → ↓↓ 到第三目, Enter
+        let mut msgs = MsgQueue::new();
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::ArrowDown), &mut msgs);
+        menu_key(&mut v, 1, Key::Named(NamedKey::Enter), &mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleBookmark))),
+            "「夹 / 去书签」须走既有 Msg::ToggleBookmark (b 键同路)"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// review 并补锁 (五轴#8/红队#9): spec 判据 1 的**真画一遍**腿 —— 跟随态
+    /// `top = count − 可见行` 时, 列表区被内容填满: 槽 0 起连续画到文件末行、
+    /// 无内部空槽、槽数 ≥ 可见行下取整 (视口无下方留白)。
+    #[test]
+    fn follow_pins_fill_viewport_with_glyphs() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-probe-fill-{}.log", std::process::id()));
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let probe = Arc::new(AtomicU32::new(1));
+        let mut v = LogView::with_viewport(Arc::clone(&probe));
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        v.focused = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        // 先画一帧写探针, 再按 app 口径钉底复画 (跟随时 top = count − visible)。
+        let mut t = TextBatch::new();
+        let mut r = RectBatch::new();
+        v.paint(area, &mut r, &mut t);
+        let visible = f64::from(probe.load(Ordering::Relaxed)) / 1000.0;
+        v.top_row = (100.0 - visible).max(0.0);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let mut slots = std::collections::BTreeSet::new();
+        for (a, b, c) in texts.glyph_clips() {
+            let y = a[1].min(b[1]).min(c[1]);
+            if y >= rows_top && y < rows_top + list_h {
+                slots.insert(((y - rows_top) / ROW_HEIGHT).floor() as u64);
+            }
+        }
+        assert_eq!(*slots.first().unwrap(), 0, "首槽有字 (视口顶即内容)");
+        let expected_rows = 100 - v.top_row.floor() as u64;
+        assert_eq!(
+            slots.len() as u64,
+            expected_rows,
+            "槽 0 起连续无空槽画到末行"
+        );
+        assert!(
+            slots.len() as f32 >= list_h / ROW_HEIGHT - 1.0,
+            "填满视口: 槽数 {} vs 可见 {:.2} 行",
+            slots.len(),
+            list_h / ROW_HEIGHT
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// SPEC-window-resize review F1 回归锁: 竖滚动条**不得贴窗缘** —— 可见拇指与
+    /// 命中带都要让出右缘 6px 缩放条带 (`danqing::EDGE_RESIZE_BAND`), 否则拖拇指
+    /// 会变成窗口缩放。A/B: 摘 EDGE_GUTTER → 命中带右缘 == area.right → 精确红。
+    #[test]
+    fn vertical_scrollbar_keeps_clear_of_edge_resize_band() {
+        let path =
+            std::env::temp_dir().join(format!("danqing-log-edge-clear-{}.log", std::process::id()));
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let mut v = LogView::new();
+        v.file = Some(Arc::new(LogFile::open(&path).unwrap()));
+        v.has_file = true;
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let (rows_top, list_h) = list_geom(&v, area);
+        let sb = v_scroll(area, rows_top, list_h, 100, 0.0).unwrap();
+        let right = area.origin.x + area.size.width;
+        let hit_right = sb.hit.origin.x + sb.hit.size.width;
+        assert!(
+            hit_right <= right - EDGE_GUTTER,
+            "命中带右缘 {hit_right} 须 ≤ 窗缘 − {EDGE_GUTTER} (缩放条带宽)"
+        );
+        let thumb_right = sb.hit.origin.x + sb.hit.size.width - (SCROLLBAR_HIT_W - SCROLLBAR_W);
+        assert!(
+            thumb_right <= right - EDGE_GUTTER,
+            "可见拇指右缘 {thumb_right} 同样须让出条带"
+        );
+        assert_eq!(
+            EDGE_GUTTER,
+            danqing::EDGE_RESIZE_BAND,
+            "让位宽 = 框架条带宽 (单一来源)"
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -4728,7 +6037,7 @@ mod tests {
         let mut texts = TextBatch::new();
         let mut rects = RectBatch::new();
         v.paint(area, &mut rects, &mut texts);
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let got = rects.instance_rects();
         let colors = rects.instance_colors();
         got.iter()
@@ -4777,7 +6086,7 @@ mod tests {
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         let (rows_top, list_h) = list_geom(&v, area);
         let sb = v_scroll(area, rows_top, list_h, v.display_count(), 0.0).unwrap();
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let grab_point = Point::new(track_x + SCROLLBAR_W / 2.0, sb.thumb_y + sb.thumb_h / 2.0);
 
         let mut msgs = danqing::widget::MsgQueue::new();
@@ -4947,7 +6256,7 @@ mod tests {
         let (mut v, path) = scroll_fixture("cursor");
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
         let (rows_top, _list_h) = list_geom(&v, area);
-        let track_x = area.origin.x + area.size.width - SCROLLBAR_W;
+        let track_x = area.origin.x + area.size.width - SCROLLBAR_W - EDGE_GUTTER;
         let mut msgs = danqing::widget::MsgQueue::new();
 
         v.event(
@@ -5061,6 +6370,23 @@ mod tests {
         msgs
     }
 
+    /// 左键完整点击（按下 + 同点抬起）—— 按钮类入口 press→release 触发。
+    fn click_at(v: &mut LogView, area: Rect, p: Point) -> Vec<Box<dyn Any>> {
+        let mut msgs = danqing::widget::MsgQueue::new();
+        for pressed in [true, false] {
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                area,
+                &mut msgs,
+            );
+        }
+        msgs
+    }
+
     /// 消息队里有没有这两种「左键专属」的副作用。
     fn acted_like_left(msgs: &[Box<dyn Any>]) -> bool {
         msgs.iter().any(|m| {
@@ -5075,7 +6401,13 @@ mod tests {
     ///
     /// 判据取**消息队列**而不是返回值: 返回值是 `Ignored` 也可能是「照样发了消息
     /// 然后说没做」, 只测返回值会放过那种形态 (M3 那批同款教训)。
-    /// 底栏 ⚙ 的命中矩形由 paint 缓存, 所以必须先画一遍它才是真的。
+    /// 底栏设置入口的命中矩形由 paint 缓存, 所以必须先画一遍它才是真的。
+    ///
+    /// **判据改判 (2026-12-13 翻案 + SPEC-ui-context-menus)**: 行区右键现在是
+    /// 行菜单入口, 「选中命中行」是菜单目标语义 (explorer 惯例; 精确面 =
+    /// `right_click_does_not_disturb_left_gestures`: 只产 Select + 开菜单)。
+    /// 本锁保全的是 P29 另一半: 右键不许开设置卡、不许做 Select 之外的左键
+    /// 动作; 中键原判据一字不动。
     #[test]
     fn right_and_middle_buttons_do_not_act_like_the_left_one() {
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
@@ -5091,10 +6423,20 @@ mod tests {
             let gear = v.settings_btn_rect.get();
             let gear_point = Point::new(gear.origin.x + 2.0, gear.origin.y + 2.0);
 
-            let on_row = press_at(&mut v, area, button, row_point);
-            assert!(!acted_like_left(&on_row), "{name} 点行不得选中该行");
+            if button == MouseButton::Right {
+                let on_row = press_at(&mut v, area, button, row_point);
+                assert!(
+                    !on_row
+                        .iter()
+                        .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenSettings))),
+                    "右键点行不得开设置卡 (P29 余留半边)"
+                );
+            } else {
+                let on_row = press_at(&mut v, area, button, row_point);
+                assert!(!acted_like_left(&on_row), "{name} 点行不得选中该行");
+            }
             let on_gear = press_at(&mut v, area, button, gear_point);
-            assert!(!acted_like_left(&on_gear), "{name} 点底栏 ⚙ 不得开设置卡");
+            assert!(!acted_like_left(&on_gear), "{name} 点底栏设置不得开设置卡");
 
             std::fs::remove_file(&path).ok();
         }
@@ -5106,14 +6448,13 @@ mod tests {
         v.paint(area, &mut rects, &mut texts);
         let gear = v.settings_btn_rect.get();
         assert!(
-            acted_like_left(&press_at(&mut v, area, MouseButton::Left, row_point)),
+            acted_like_left(&click_at(&mut v, area, row_point)),
             "左键仍须选中行"
         );
         assert!(
-            acted_like_left(&press_at(
+            acted_like_left(&click_at(
                 &mut v,
                 area,
-                MouseButton::Left,
                 Point::new(gear.origin.x + 2.0, gear.origin.y + 2.0)
             )),
             "左键仍须开设置卡"
@@ -5145,28 +6486,33 @@ mod tests {
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ExportEntryClicked))),
             "右键不得触发导出"
         );
-        let left = press_at(&mut v, area, MouseButton::Left, p);
+        let left = click_at(&mut v, area, p);
         assert!(
             left.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ExportEntryClicked))),
             "左键必须发 ExportEntryClicked"
         );
-        // 点穿防护 (评审 M4): 事件须被认领, 且**恰一条** ExportEntryClicked ——
+        // 点穿防护 (评审 M4): 按下与抬起都须 Consumed, 抬起恰发一条 ExportEntryClicked ——
         // 落入「此处无行」分支会追尾 Notice 覆盖守卫文案 (家族⑤次序陷阱)。
         let mut msgs = danqing::widget::MsgQueue::new();
-        let r = v.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: p,
-            },
-            area,
-            &mut msgs,
-        );
-        assert!(
-            matches!(r, EventResult::Consumed),
-            "导出钮点击须 Consumed (不落列表分支)"
-        );
+        for pressed in [true, false] {
+            let r = v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed,
+                    position: p,
+                },
+                area,
+                &mut msgs,
+            );
+            assert!(
+                matches!(r, EventResult::Consumed),
+                "导出钮点击须 Consumed (不落列表分支)"
+            );
+            if pressed {
+                assert!(msgs.is_empty(), "按下当帧不发消息 (press→release)");
+            }
+        }
         assert_eq!(msgs.len(), 1, "只许一条, 不许 Notice 追尾");
         assert!(matches!(
             msgs.first().unwrap().downcast_ref::<Msg>(),
@@ -5192,7 +6538,7 @@ mod tests {
             "会话入口必须在导出入口左侧且不重叠"
         );
         let p = Point::new(sess.origin.x + 2.0, sess.origin.y + 2.0);
-        let left = press_at(&mut v, area, MouseButton::Left, p);
+        let left = click_at(&mut v, area, p);
         assert!(
             left.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenSessionMenu))),
@@ -5229,7 +6575,7 @@ mod tests {
             "次序: 合并… 在 会话 左侧且不重叠"
         );
         let p = Point::new(sess.origin.x + 2.0, sess.origin.y + 2.0);
-        let msgs = press_at(&mut v, area, MouseButton::Left, p);
+        let msgs = click_at(&mut v, area, p);
         assert!(
             msgs.iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenSessionMenu))),
@@ -5865,7 +7211,7 @@ mod tests {
         let sel = th.selection();
         let accent = th.accent();
         let row0_y = HEADER_H; // 表格模式有表头
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let accent_rect = Rect::from_xywh(0.0, row0_y, 3.0, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
@@ -5899,7 +7245,7 @@ mod tests {
 
         let hover = row_hover_bg(crate::config::AppTheme::Light);
         let row0_y = HEADER_H;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
         let has_hover = rects_vec
@@ -5931,7 +7277,7 @@ mod tests {
         let hit = hit_row_bg(crate::config::AppTheme::Light);
         let hover = row_hover_bg(crate::config::AppTheme::Light);
         let row0_y = HEADER_H;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
 
@@ -5987,8 +7333,8 @@ mod tests {
         let sel = th.selection();
         let row0_y = HEADER_H;
         let row1_y = HEADER_H + ROW_HEIGHT;
-        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
-        let row1_rect = Rect::from_xywh(0.0, row1_y, 800.0 - SCROLLBAR_W, ROW_HEIGHT);
+        let row0_rect = Rect::from_xywh(0.0, row0_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
+        let row1_rect = Rect::from_xywh(0.0, row1_y, 800.0 - SCROLLBAR_W - EDGE_GUTTER, ROW_HEIGHT);
         let rects_vec = rects.instance_rects();
         let colors = rects.instance_colors();
 
@@ -6875,6 +8221,11 @@ mod tests {
         );
         assert_eq!(v.col_move_drag.get(), Some((0, 1)), "升级且缝隙 = 1");
         assert!(v.header_press.is_none());
+        assert_eq!(
+            v.cursor_icon(),
+            Some(danqing::CursorIcon::EwResize),
+            "换位拖拽期间光标不得回退默认箭头"
+        );
         v.event(
             &Event::MouseInput {
                 button: MouseButton::Left,
@@ -7195,11 +8546,11 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// 评审 Critical/深潜 A2: 表头右键开列管理 (D3 第二入口) ——
-    /// 原先 `button != Left` 提前返回把右键分支变成死代码。中键不冒充;
-    /// 表头外右键照旧无动作 (P29 不破)。
+    /// 表头右键入口 2026-12-15 验收裁去掉 (原评测 Critical/深潜 A2 接通过的 D3
+    /// 第二入口): 表头右键不再开列管理; 列管理只留「列…」按钮 (左键) 这一入口;
+    /// 中键不冒充; 行区右键只弹行菜单、不开列管理。
     #[test]
-    fn header_right_click_opens_col_menu() {
+    fn header_right_click_opens_nothing_and_cols_button_is_sole_entry() {
         let (mut v, path) = cell_fixture("hdr-rc");
         v.columns = ColumnConfig::from_schema(&["level".to_string(), "msg".to_string()]);
         let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
@@ -7210,9 +8561,10 @@ mod tests {
         let body = Point::new((h0.x0 + h0.x1) / 2.0, HEADER_H / 2.0);
         let msgs = press_at(&mut v, area, MouseButton::Right, body);
         assert!(
-            msgs.iter()
+            !msgs
+                .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
-            "表头右键须发 OpenColMenu"
+            "表头右键入口已去掉: 不得开列管理"
         );
         let msgs = press_at(&mut v, area, MouseButton::Middle, body);
         assert!(
@@ -7220,6 +8572,18 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
             "中键不冒充右键"
+        );
+        // 「列…」按钮仍是 (唯一) 列管理入口
+        let rb = v.cols_btn_rect.get();
+        let btn = Point::new(
+            rb.origin.x + rb.size.width / 2.0,
+            rb.origin.y + rb.size.height / 2.0,
+        );
+        let msgs = click_at(&mut v, area, btn);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
+            "「列…」按钮左键须照旧发 OpenColMenu"
         );
         let msgs = press_at(
             &mut v,
@@ -7231,7 +8595,7 @@ mod tests {
             !msgs
                 .iter()
                 .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenColMenu))),
-            "表头外右键不开列管理"
+            "行区右键只弹行菜单, 不开列管理"
         );
         std::fs::remove_file(&path).ok();
     }
@@ -8079,10 +9443,16 @@ mod tests {
             Constraints::loose(Size::new(600.0, FILTER_BAR_H)),
             &mut texts,
         );
+        bar.fields_hover.set(true);
+        bar.fields_pressed.set(true);
         bar.paint(area, &mut rects, &mut texts);
         assert!(
             bar.fields_btn_rect.get().size.width <= 0.0,
             ".log 不出「字段…」"
+        );
+        assert!(
+            !bar.fields_hover.get() && !bar.fields_pressed.get(),
+            "按钮消失时应清 hover/pressed，防手型残留"
         );
         // JSONL 表格 (有 schema) → 出按钮
         app.mode = ViewMode::Table;
@@ -8098,16 +9468,78 @@ mod tests {
         bar.paint(area, &mut rects, &mut texts);
         let r = bar.fields_btn_rect.get();
         assert!(r.size.width > 0.0, "表格语境出「字段…」");
-        // 点击 → OpenPicker; 命中矩形与绘制同源
+        let filter_ids = icon_mask_ref(&[IconKind::Filter]);
+        assert!(
+            filter_ids
+                .iter()
+                .all(|id| texts.icon_mask_ids().contains(id)),
+            "「字段…」应画 Filter 掩码: {:?}",
+            texts.icon_mask_ids()
+        );
+        assert!(
+            bar.fields_reserved.get() >= 12.0 + 4.0,
+            "让位宽须计入图标+间距: {}",
+            bar.fields_reserved.get()
+        );
+        let th = app.theme.theme();
+        let point = Point::new(r.origin.x + r.size.width / 2.0, FILTER_BAR_H / 2.0);
+        assert!(
+            bar.hit_area().is_some_and(|hit| hit.contains(point)),
+            "Bar 的 hit_area 应覆盖「字段…」按钮 (框架手型探测前提)"
+        );
+        // hover → Pointer + hover 底
         let mut msgs = MsgQueue::new();
-        bar.event(
-            &Event::MouseInput {
-                button: MouseButton::Left,
-                pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, FILTER_BAR_H / 2.0),
-            },
-            area,
-            &mut msgs,
+        bar.event(&Event::CursorMoved(point), area, &mut msgs);
+        assert_eq!(
+            bar.cursor_icon(),
+            Some(CursorIcon::Pointer),
+            "字段… hover 给手型"
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        bar.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects
+                .instance_colors()
+                .contains(&lin(crate::ui_kit::hover_bg(&th))),
+            "字段… hover 底"
+        );
+        // 按下不发消息 + pressed 底
+        let mut msgs = MsgQueue::new();
+        assert_eq!(
+            bar.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: point,
+                },
+                area,
+                &mut msgs,
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下不发 OpenPicker");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        bar.paint(area, &mut rects, &mut texts);
+        assert!(
+            rects
+                .instance_colors()
+                .contains(&lin(crate::ui_kit::pressed_bg(&th))),
+            "字段… pressed 底"
+        );
+        // 区内抬起 → OpenPicker
+        assert_eq!(
+            bar.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: point,
+                },
+                area,
+                &mut msgs,
+            ),
+            EventResult::Consumed
         );
         assert!(
             msgs.iter()
@@ -8120,12 +9552,557 @@ mod tests {
             &Event::MouseInput {
                 button: MouseButton::Right,
                 pressed: true,
-                position: Point::new(r.origin.x + r.size.width / 2.0, FILTER_BAR_H / 2.0),
+                position: point,
             },
             area,
             &mut msgs,
         );
         assert!(msgs.is_empty(), "右键不冒充左键");
+        // 拖出/离窗复位 pressed 与 hover
+        bar.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: point,
+            },
+            area,
+            &mut msgs,
+        );
+        bar.event(&Event::CursorLeft, area, &mut msgs);
+        assert!(!bar.fields_pressed.get(), "离窗清 pressed");
+        assert!(!bar.fields_hover.get(), "离窗清 hover");
+        assert_eq!(bar.cursor_icon(), None);
         std::fs::remove_file(&cfg).ok();
+    }
+
+    // ---- loglens-adoption T1: 底栏四入口 ----
+
+    fn icon_mask_ref(kinds: &[IconKind]) -> Vec<u16> {
+        use danqing::widget::Icon;
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        for k in kinds {
+            Icon::themed(&LightTheme, *k)
+                .size(12.0)
+                .color(Color::BLACK)
+                .paint(
+                    Rect::from_xywh(0.0, 0.0, 12.0, 12.0),
+                    &mut rects,
+                    &mut texts,
+                );
+        }
+        texts.icon_mask_ids()
+    }
+
+    fn bottom_bar_fixture(tag: &str) -> (LogView, std::path::PathBuf, Rect) {
+        let (mut v, path) = cell_fixture(tag);
+        v.export_label = "导出…".to_string();
+        let area = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        (v, path, area)
+    }
+
+    fn entry_point(r: Rect) -> Point {
+        Point::new(
+            r.origin.x + r.size.width / 2.0,
+            r.origin.y + r.size.height / 2.0,
+        )
+    }
+
+    fn paints_color(rects: &RectBatch, c: Color) -> bool {
+        rects.instance_colors().contains(&lin(c))
+    }
+
+    #[test]
+    fn bottom_bar_paints_expected_icons_and_switches_export_icon_when_running() {
+        let (mut v, path, area) = bottom_bar_fixture("t1-icons");
+        let mut texts = TextBatch::new();
+        let mut rects = RectBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert_eq!(
+            texts.icon_mask_ids(),
+            icon_mask_ref(&[
+                IconKind::Merge,
+                IconKind::Save,
+                IconKind::Download,
+                IconKind::Settings,
+                IconKind::Columns
+            ]),
+            "底栏应画 Merge/Save/Download/Settings 四枚图标（表格模式另含表头 Columns）"
+        );
+
+        v.export_running = true;
+        v.export_label = "取消导出 50%".to_string();
+        let mut texts_r = TextBatch::new();
+        let mut rects_r = RectBatch::new();
+        v.paint(area, &mut rects_r, &mut texts_r);
+        assert_eq!(
+            texts_r.icon_mask_ids(),
+            icon_mask_ref(&[
+                IconKind::Merge,
+                IconKind::Save,
+                IconKind::Stop,
+                IconKind::Settings,
+                IconKind::Columns
+            ]),
+            "导出作业态应画 Stop 图标（表格模式另含表头 Columns）"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bottom_bar_hover_and_pressed_paint_distinct_backdrops() {
+        let (mut v, path, area) = bottom_bar_fixture("t1-feedback");
+        let rect = v.settings_btn_rect.get();
+        let p = entry_point(rect);
+        let mut msgs = MsgQueue::new();
+
+        v.event(&Event::CursorMoved(p), area, &mut msgs);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let th = v.theme.theme();
+        assert!(
+            paints_color(&rects, crate::ui_kit::hover_bg(&th)),
+            "hover 时应画 hover_bg 底"
+        );
+        assert!(
+            !paints_color(&rects, crate::ui_kit::pressed_bg(&th)),
+            "未按下时不得画 pressed_bg"
+        );
+        assert_eq!(v.cursor_icon(), Some(CursorIcon::Pointer), "hover 给手型");
+
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            paints_color(&rects, crate::ui_kit::pressed_bg(&th)),
+            "按下时应画 pressed_bg 底"
+        );
+        assert!(
+            !paints_color(&rects, crate::ui_kit::hover_bg(&th)),
+            "按下态不叠 hover_bg（两态可辨）"
+        );
+        assert_eq!(v.cursor_icon(), Some(CursorIcon::Pointer), "按下时保持手型");
+
+        // 拖出复位 pressed
+        v.event(&Event::CursorMoved(Point::new(10.0, 10.0)), area, &mut msgs);
+        assert_eq!(v.bottom_pressed.get(), None, "拖出应复位 pressed");
+        assert_eq!(v.cursor_icon(), None, "移出入口不再给手型");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bottom_entries_emit_on_release_inside_only() {
+        let (mut v, path, area) = bottom_bar_fixture("t1-click");
+        let entries = [
+            (BottomEntry::Settings, v.settings_btn_rect.get()),
+            (BottomEntry::Export, v.export_btn_rect.get()),
+            (BottomEntry::Sessions, v.sessions_btn_rect.get()),
+            (BottomEntry::Merge, v.merge_btn_rect.get()),
+        ];
+        for (entry, rect) in entries {
+            let p = entry_point(rect);
+            let mut msgs = MsgQueue::new();
+            assert_eq!(
+                v.event(
+                    &Event::MouseInput {
+                        button: MouseButton::Left,
+                        pressed: true,
+                        position: p,
+                    },
+                    area,
+                    &mut msgs
+                ),
+                EventResult::Consumed
+            );
+            assert!(msgs.is_empty(), "按下当帧不得发消息: {entry:?}");
+            assert_eq!(v.bottom_pressed.get(), Some(entry), "按下应进 pressed 态");
+            assert_eq!(
+                v.event(
+                    &Event::MouseInput {
+                        button: MouseButton::Left,
+                        pressed: false,
+                        position: p,
+                    },
+                    area,
+                    &mut msgs
+                ),
+                EventResult::Consumed
+            );
+            assert_eq!(msgs.len(), 1, "区内抬起恰发一条: {entry:?}");
+            assert!(match entry {
+                BottomEntry::Settings => {
+                    matches!(msgs[0].downcast_ref::<Msg>(), Some(Msg::OpenSettings))
+                }
+                BottomEntry::Export => {
+                    matches!(msgs[0].downcast_ref::<Msg>(), Some(Msg::ExportEntryClicked))
+                }
+                BottomEntry::Sessions => {
+                    matches!(msgs[0].downcast_ref::<Msg>(), Some(Msg::OpenSessionMenu))
+                }
+                BottomEntry::Merge => {
+                    matches!(msgs[0].downcast_ref::<Msg>(), Some(Msg::OpenMergeMenu))
+                }
+            });
+            assert_eq!(v.bottom_pressed.get(), None, "抬起复位 pressed");
+
+            // 按下后拖出再抬起: 不发消息
+            let mut msgs = MsgQueue::new();
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p,
+                },
+                area,
+                &mut msgs,
+            );
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: Point::new(10.0, 10.0),
+                },
+                area,
+                &mut msgs,
+            );
+            assert!(msgs.is_empty(), "抬起在区外不发消息: {entry:?}");
+            assert_eq!(v.bottom_pressed.get(), None);
+        }
+
+        // 右键不冒充
+        let p = entry_point(v.settings_btn_rect.get());
+        let msgs = press_at(&mut v, area, MouseButton::Right, p);
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::OpenSettings))),
+            "右键不得开设置卡"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bottom_bar_entries_do_not_overlap_with_icons() {
+        let (v, path, _area) = bottom_bar_fixture("t1-layout");
+        let rects = [
+            v.settings_btn_rect.get(),
+            v.export_btn_rect.get(),
+            v.sessions_btn_rect.get(),
+            v.merge_btn_rect.get(),
+        ];
+        for r in rects {
+            assert!(r.size.width > 0.0, "有文件时四入口都必须在场");
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let overlap = a.origin.x < b.origin.x + b.size.width
+                    && b.origin.x < a.origin.x + a.size.width;
+                assert!(!overlap, "入口 {i} 与 {j} 不得重叠: {a:?} / {b:?}");
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    // ---- loglens-adoption T2: 表头 列… / 过滤栏 字段… / 展开标识 ----
+
+    #[test]
+    fn cols_button_paints_columns_icon_with_hover_pressed_and_release() {
+        let (mut v, path) = cell_fixture("t2-cols");
+        v.columns = ColumnConfig::from_schema(&["level".to_string(), "msg".to_string()]);
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let columns_ids = icon_mask_ref(&[IconKind::Columns]);
+        assert!(
+            columns_ids
+                .iter()
+                .all(|id| texts.icon_mask_ids().contains(id)),
+            "表头「列…」应画 Columns 掩码: {:?}",
+            texts.icon_mask_ids()
+        );
+        let r = v.cols_btn_rect.get();
+        let p = entry_point(r);
+        let mut msgs = MsgQueue::new();
+        v.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(
+            v.cursor_icon(),
+            Some(CursorIcon::Pointer),
+            "列… hover 给手型"
+        );
+        let th = v.theme.theme();
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            paints_color(&rects, crate::ui_kit::hover_bg(&th)),
+            "列… hover 底"
+        );
+
+        let mut msgs = MsgQueue::new();
+        assert_eq!(
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下不发 OpenColMenu");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            paints_color(&rects, crate::ui_kit::pressed_bg(&th)),
+            "列… pressed 底"
+        );
+        assert_eq!(
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(
+            msgs[0].downcast_ref::<Msg>(),
+            Some(Msg::OpenColMenu)
+        ));
+
+        // 拖出取消
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: Point::new(300.0, HEADER_H + 5.0),
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "拖出抬起不发 OpenColMenu");
+
+        // 列宽手柄 hover → EwResize
+        v.columns = ColumnConfig::from_schema(&["level".to_string(), "msg".to_string()]);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let h0 = v.header_geom.borrow()[0];
+        v.event(
+            &Event::CursorMoved(Point::new(h0.x1, HEADER_H / 2.0)),
+            area,
+            &mut msgs,
+        );
+        assert_eq!(
+            v.cursor_icon(),
+            Some(CursorIcon::EwResize),
+            "列宽手柄给水平缩放光标"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn expand_icon_uses_chevron_masks_with_hover_pressed_and_release_toggle() {
+        let path = std::env::temp_dir().join(format!(
+            "danqing-log-t2-expand-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "{\"level\":\"ERROR\",\"ctx\":{\"k\":\"v\"}}\n{\"level\":\"INFO\"}\n",
+        )
+        .unwrap();
+        let file = LogFile::open(&path).unwrap();
+        let mut v = LogView::new();
+        v.file = Some(Arc::new(file));
+        v.has_file = true;
+        v.focused = true;
+        v.gutter_w.set(56.0);
+        v.mode = ViewMode::Table;
+        v.schema = Some(Arc::new(Schema {
+            columns: vec![Column {
+                name: "level".into(),
+                width_chars: 5,
+            }],
+        }));
+        let area = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let row_y = HEADER_H;
+
+        assert_eq!(expand_icon_kind(false), IconKind::ChevronRight);
+        assert_eq!(expand_icon_kind(true), IconKind::ChevronDown);
+
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let collapsed_ids = icon_mask_ref(&[IconKind::ChevronRight]);
+        assert!(
+            collapsed_ids
+                .iter()
+                .all(|id| texts.icon_mask_ids().contains(id)),
+            "折叠行应画 ChevronRight: {:?}",
+            texts.icon_mask_ids()
+        );
+        v.expanded.expand(0, 1);
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        let expanded_ids = icon_mask_ref(&[IconKind::ChevronDown]);
+        assert!(
+            expanded_ids
+                .iter()
+                .all(|id| texts.icon_mask_ids().contains(id)),
+            "展开行应画 ChevronDown: {:?}",
+            texts.icon_mask_ids()
+        );
+        // 还原折叠态供交互测试
+        v.expanded.collapse(0);
+
+        // 悬停/按压：图标颜色由 primary → accent → pressed_over(accent)
+        let th = v.theme.theme();
+        let pressed_color = lin(crate::ui_kit::pressed_over(th.accent(), &th));
+        let hot = Rect::from_xywh(0.0, row_y, EXPAND_W, ROW_HEIGHT);
+        let p = Point::new(hot.origin.x + hot.size.width / 2.0, hot.origin.y + 10.0);
+        let mut msgs = MsgQueue::new();
+        v.event(&Event::CursorMoved(p), area, &mut msgs);
+        assert_eq!(
+            v.cursor_icon(),
+            Some(CursorIcon::Pointer),
+            "展开列 hover 手型"
+        );
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == lin(th.accent())),
+            "悬停展开图标应转 accent"
+        );
+
+        let mut msgs = MsgQueue::new();
+        assert_eq!(
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    position: p
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(msgs.is_empty(), "按下不发 ToggleExpand");
+        let mut rects = RectBatch::new();
+        let mut texts = TextBatch::new();
+        v.paint(area, &mut rects, &mut texts);
+        assert!(
+            texts
+                .instance_colors()
+                .iter()
+                .any(|c| [c.r, c.g, c.b, c.a] == pressed_color),
+            "按下展开图标应用 pressed_over(accent)"
+        );
+        assert_eq!(
+            v.event(
+                &Event::MouseInput {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    position: p
+                },
+                area,
+                &mut msgs
+            ),
+            EventResult::Consumed
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleExpand(0)))),
+            "release-inside 发 ToggleExpand(0)"
+        );
+
+        // 不可展开行：press + release 才发 notice，且永不发 ToggleExpand
+        let leaf_p = Point::new(p.x, HEADER_H + ROW_HEIGHT + 8.0);
+        let mut msgs = MsgQueue::new();
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: leaf_p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty(), "不可展开行按下不发 notice");
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: false,
+                position: leaf_p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert!(
+            said(&msgs, "无嵌套可展"),
+            "不可展开行 release-inside 须说明原因"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.downcast_ref::<Msg>(), Some(Msg::ToggleExpand(_)))),
+            "不可展开行不得发 ToggleExpand"
+        );
+
+        // CursorLeft 清 pressed 与手型
+        v.event(
+            &Event::MouseInput {
+                button: MouseButton::Left,
+                pressed: true,
+                position: p,
+            },
+            area,
+            &mut msgs,
+        );
+        assert_eq!(v.cursor_icon(), Some(CursorIcon::Pointer));
+        v.event(&Event::CursorLeft, area, &mut msgs);
+        assert_eq!(v.pressed_expand.get(), None, "离窗应清 pressed 锚点");
+        assert_eq!(v.cursor_icon(), None, "离窗复位光标");
+        std::fs::remove_file(&path).ok();
     }
 }

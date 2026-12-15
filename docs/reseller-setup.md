@@ -303,6 +303,13 @@ Fonts（默认 Lato）/ Focus state / General 维持默认。
 4. 每月导出一次 Sales CSV 存档（对账 + 退款复查）
 ```
 
+**agent 增强分工（2026-10-28 定）**：第 1 步盯单 = agent（API 读 transactions，
+**以完成态为准**——微信单防延迟捕获；节奏 = 用户每天一句「巡检」或订单通知
+邮件到了喊一声）；第 2 步签发 + 第 3 步草稿 = agent（keygen 本地跑 + 按下方
+模板填好 key/邮箱/档位）；第 3 步**发送 = 用户本人**（买家信任链在卖家 QQ 邮箱，
+agent 无发信能力；备胎 = Paddle 后台给 customer 发消息）。24h 交付承诺的瓶颈
+= 用户发送那一下。首单实证（10-28 自购单）：收据邮件正常送达未进垃圾箱。
+
 邮件模板（草稿）:
 
 > 感谢购买丹青日志 LogLens 完整版（个人档）。
@@ -373,8 +380,12 @@ Fonts（默认 Lato）/ Focus state / General 维持默认。
       HTTP 200 / `pay.paddle.com` 405 / `checkout.paddle.com` 404（后两个根
       路径无 GET 是预期，TLS 握手全部成功未被墙）；真 checkout 页带表单的
       终验随真购买验证一并
-- [ ] 真购买链路验证（前提③前置）：自己下一单 $29 → 走通 签发→激活→升级提示消失
-      —— **现在即可走**（链接已活、code 已回填；dev 构建上激活即验，不必等发布日）
+- [x] 真购买链路验证（前提③前置）：自己下一单 $29 → 走通 签发→激活→升级提示消失
+      —— **已走通（2026-10-28）**：自购单付款落账（`txn_01m5z37pc…` completed $19
+      早鸟价 = 折扣自动应用实证，微信通路 + 买家 locale zh-Hans = 中文买家链实证）
+      → keygen 签发 → 免费态激活 → 付费态翻转（实机截图在案）；收据邮件正常送达。
+      **收银台全链（付款→落账→签发→激活→门控开）闭环**。此单剔除出首单外检
+      （calibration-30d.md 记档）
 - [x] Paddle 账号资料两项顺手改（Account settings 页标注「Paddle sets these
       details，改须发邮件」）：**Product website** `github.com/14uncle/danqing-log`
       → `https://14uncle.github.io`；**Company display name** Not set → Danqing

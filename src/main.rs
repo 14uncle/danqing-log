@@ -40,10 +40,12 @@ mod sidebar;
 mod store_license;
 mod toast;
 mod tray;
+mod ui_kit;
 mod view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -70,6 +72,78 @@ const SEARCH_HIT_CAP: usize = 1_000_000;
 /// tail 追加同步/异步阈值: 新追加字节几乎必在页缓存 (写入方刚产生的写回页),
 /// 串行增量索引 ~2.4GB/s → 32MB ≈ 13ms ≤ 16ms 帧预算 (async-open plan D3)。
 const APPEND_SYNC_MAX_BYTES: u64 = 32 << 20;
+
+/// 追新受阻报警阈值 (SPEC-live-tail-liveness D3): 连续 N 轮 stat / 追加失败
+/// 才在底栏明示。250ms × 8 ≈ 2 秒 —— 轮转间隙、写入方短暂独占是常态,
+/// 瞬断不该报警; 2 秒后仍失败才值得用户看。
+const TAIL_FAIL_ALERT: u32 = 8;
+
+/// 帧间隔断档阈值 (SPEC-live-tail-liveness D4): 相邻两次 tick 间隔超 1 秒
+/// 视为 UI 主线程卡顿。常规帧 ~16ms、轮询节流 250ms, 都远在阈值下。
+const STALL_WARN_GAP: Duration = Duration::from_millis(1000);
+
+/// 断档日志**上界** (D4, review 并账): 超过 30 秒的 gap 不记 —— 那是
+/// 系统睡眠 / 休眠恢复 / OS 模态循环 (拖窗、边缘缩放、原生文件对话框、
+/// 托盘菜单) 这类**正常**阻塞, 与本批要抓的「可恢复卡顿」不同源。
+/// 代价诚实记: 真卡 30 秒以上的事件会漏记 (低于上界才会被记)。
+const STALL_LOG_MAX: Duration = Duration::from_secs(30);
+
+/// 预热帧数 (D4, review 并账): 前两帧不判断档 —— 首帧含 GPU 管线冷启动,
+/// 是启动成本不是卡顿 (框架自己就为它单独打「预渲染首帧耗时」)。
+const STALL_WARMUP_FRAMES: u32 = 2;
+
+/// `LOGLENS_DEBUG_STALL_MS` 的触发帧 (验收闸): 定在第 5 帧 —— 预热期之后,
+/// 这样通用断档检测器**真的会**抓到这条强制卡顿并落「卡顿 Xs (阶段: ...)」,
+/// 验收演示的是生产同一条通道, 而不是一条专供的假日志。
+const DEBUG_STALL_AT_FRAME: u32 = 5;
+
+/// 单轮 tail 轮询的慢阈值 (D4): 有动作且总耗时超此值才打 `perf tail_poll`。
+/// 50ms 已远超一帧预算 (16ms), 低于它的轮询进日志只会成噪音。
+const SLOW_TAIL_MS: u128 = 50;
+
+/// `perf tail_poll` 的最小间隔 (D4, review 并账): 持续慢轮询 4 次/秒自身会刷爆
+/// 日志 —— 每秒至多一条, 压测时的形态变化仍然看得见。
+const SLOW_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// tick 阶段名 (D4 卡顿日志指认用), **单点定义** —— 裸字符串拼错不会编译失败,
+/// 也没有测试守着; 收成常量后 typo 是编译错误。
+pub(crate) mod phase {
+    /// 无重活 (初值)。
+    pub const IDLE: &str = "idle";
+    /// 增长检测的 stat 轮询。
+    pub const TAIL_STAT: &str = "tail_stat";
+    /// 同步增量追加 (`append_from`)。
+    pub const TAIL_APPEND: &str = "tail_append";
+    /// 增量过滤命中并入。
+    pub const TAIL_FILTER: &str = "tail_filter";
+    /// 级别计数增量更新。
+    pub const TAIL_LEVELS: &str = "tail_levels";
+    /// 追加落地的收尾 (钉底 + 底栏)。
+    pub const TAIL_LAND: &str = "tail_land";
+    /// 轮转/截断/巨量追平的异步重建发起。
+    pub const REBUILD: &str = "rebuild";
+    /// 验收闸强制卡顿 (LOGLENS_DEBUG_STALL_MS)。
+    pub const DEBUG_STALL: &str = "debug_stall";
+    /// tick 正常收尾 —— 之后再卡属框架渲染/等待面。
+    pub const POST_TICK: &str = "post_tick";
+}
+
+/// 帧间隔断档纯函数 (D4): 只在 `STALL_WARN_GAP < gap ≤ STALL_LOG_MAX` 时返回
+/// —— 下界滤掉常规帧, 上界滤掉睡眠/模态循环这类正常长阻塞 (见两常量注释)。
+///
+/// 抽成纯函数是为了**可测** —— 注入两个 `Instant` 造任意 gap, 不靠 sleep。
+fn stall_gap(prev: Option<Instant>, now: Instant) -> Option<Duration> {
+    let gap = now.saturating_duration_since(prev?);
+    (gap > STALL_WARN_GAP && gap <= STALL_LOG_MAX).then_some(gap)
+}
+
+/// 帧内归因判定 (D4): tick 本体耗时超阈值 ⇒ 该用**当时**的阶段名落日志。
+///
+/// 日志行本身不可断言, 但「该不该记 / 记哪个阶段」可以 —— 抽成纯函数后,
+/// 「卡在 tail_append 却报 post_tick」这种指错层的退化会被锁抓住。
+fn slow_tick_phase(body: Duration, phase: &'static str) -> Option<&'static str> {
+    (body > STALL_WARN_GAP).then_some(phase)
+}
 
 /// **合并态**增量合流的同步闸 (T9 实测定，比字节闸更紧): 单文件侧的 32 MiB
 /// 口径只按**文件行索引**的成本定 («2.4GB/s»), 不含合并侧的增量合流 —— 而
@@ -289,8 +363,39 @@ pub(crate) struct LogApp {
     path: PathBuf,
     /// 跟随模式：新行到达自动滚底 (F 键 toggle)。
     follow: bool,
+    /// 视口行数探针 (SPEC-bottom-clamp D1): [`view::LogView`] paint 每帧写入可见
+    /// 行数, [`Self::max_top`] 读它算视觉底。初值 1 ⇒ 首帧前与旧口径 (count−1)
+    /// 等价; 全在 UI 线程读写, Relaxed 足够。
+    viewport: Arc<AtomicU32>,
     /// 上次 stat 轮询时刻 (250ms 节流)。
     last_stat_poll: Instant,
+    /// 心跳秒表当前值 (秒, 累计运行时长)。跟随态底栏 `· FOLLOW 00:12:34`
+    /// 读它 (SPEC-live-tail-liveness D2) —— 秒表在走 = UI 活着; 行数不动
+    /// = 真没输出; 秒表停 = UI 线程冻住。**每帧由 [`Self::heartbeat_tick`]
+    /// 推进, 秒变且跟随态才重建底栏串** (禁止每帧刷)。
+    heartbeat_sec: u64,
+    /// 追新受阻连续失败轮数 (SPEC-live-tail-liveness D3, 单文件口径)。
+    /// 达 [`TAIL_FAIL_ALERT`] 才底栏明示「追新受阻」; 任一轮成功清零。
+    /// **合并路不走它** —— 那里的「断流 N 源」是既有立即标记语义, 本批零改动。
+    tail_fail_streak: u32,
+    /// 上一帧 tick **收尾**时刻 (D4 断档检测的参照; `None` = 首帧)。
+    ///
+    /// 参照点放在收尾而非开头: tick 本体的耗时由帧内日志单独归因
+    /// (`tick 本体耗时`), 跨帧 gap 就只剩「渲染 + 等待」这一个面的时间 ——
+    /// 两者分开才说得清卡在哪一层 (review 并账: 原实现把两个面混在一个数里,
+    /// 且阶段名恒被 `post_tick` 覆盖)。
+    last_tick: Option<Instant>,
+    /// 已跑的 tick 帧数 (D4 预热闸用; 单调递增)。
+    tick_count: u32,
+    /// 上次打 `perf tail_poll` 的时刻 (节流用; `None` = 尚未打过)。
+    slow_poll_log_at: Option<Instant>,
+    /// 最近进入的工作阶段名 (D4 卡顿日志指认用): `idle` 初值 / `tail_stat` /
+    /// `tail_append` / `tail_filter` / `tail_levels` / `tail_land` / `rebuild` /
+    /// `debug_stall` / `post_tick` (tick 正常收尾, 之后再卡就是框架/渲染面)。
+    last_phase: &'static str,
+    /// 验收用强制卡顿 (OQ4, `LOGLENS_DEBUG_STALL_MS` 毫秒): 一次性生效,
+    /// **测试构建恒 None** (见 [`Self::initial_debug_stall`]), 生产未设时零分支。
+    debug_stall_ms: Option<u64>,
     /// 底栏提示 (截断/轮转等一次性事件)。
     ///
     /// **改它一律走 [`Self::set_notice`]**, 不直接赋值 —— 直接赋值会漏掉消退期限，
@@ -429,10 +534,10 @@ pub(crate) enum Msg {
     /// 有意的：① 它是绝对定位，拖拽是「拇指在哪内容就在哪」而不是增量;
     /// ② 它**不动 `selected`** —— 抓滚动条是「看」不是「选」, 见 todo T17 不变量 ③。
     ///
-    /// `at_bottom` = 目标就在**条能被拖到的最底**。它存在只为一个理由：跟随态下
-    /// app 的 `top_row` 用 `count-1` 口径，而条能表达的最大值是 `count-可见行数`
-    /// —— 两者不等，直接比 `top < top_row` 会把「在底部碰一下条」误判成「向上看」
-    /// 而**静默脱掉 FOLLOW** (T17 review 抓出来的)。带上这一位，判断才有据可依。
+    /// `at_bottom` = 目标就在**条能被拖到的最底**。两界已在 SPEC-bottom-clamp D2
+    /// 合并 (app `max_top()` 与条几何同值), 本旗转型为**浮点防御位**: 条底反算
+    /// 与探针毫行舍入差 ≤5e-4 行, 无此位时「拖到条底」可能被判成离底而静默
+    /// 脱掉 FOLLOW (T17 review 抓出来的形态)。摘掉它不改变生产行为。
     ScrollTo {
         top: f64,
         at_bottom: bool,
@@ -493,7 +598,7 @@ pub(crate) enum Msg {
     UpgradePurchase,
     /// 点分析面板的字段行：分析该字段 (门控点位，D5)。
     AnalyzeField(usize),
-    /// 结果视图「← 换个字段」: 清结果回选择器。
+    /// 结果视图「换个字段」: 清结果回选择器。
     AnalysisBack,
     /// 底栏「导出…」/ `Ctrl+E` (SPEC-v1x-export D7): 作业态点 = 取消;
     /// 否则门控 (免费态弹升级提示，**保存对话框之前**) → 开格式菜单。
@@ -510,7 +615,8 @@ pub(crate) enum Msg {
     /// 表头拖拽换位落点：`name` 移到 `before` 之前 (`None` = 排尾;
     /// `before == name` = 落点即原位无操作)。
     ColumnMoveBefore(String, Option<String>),
-    /// 表头「列…」按钮 / 表头右键：开列管理弹层 (与导出菜单互斥，D3)。
+    /// 表头「列…」按钮（唯一入口；表头右键入口 2026-12-15 验收裁去掉）：
+    /// 开列管理弹层 (与导出菜单互斥，D3)。
     OpenColMenu,
     /// 关列管理弹层 (scrim 点击 / Esc)。
     CloseColMenu,
@@ -542,6 +648,17 @@ pub(crate) enum Msg {
     PickerSubmit(String),
     /// Ctrl+O / 拖拽文件：打开新文件。
     OpenFile(PathBuf),
+    /// 「打开文件…」空态动作钮 (SPEC-ui-empty-state N1): 镜像 Ctrl+O 同路 ——
+    /// 对话框在臂内开 (`PickMergeSource` 模式), 出口仍是 `OpenFile`。
+    PickLogFile,
+    /// 行右键菜单「夹 / 去书签」(SPEC-ui-context-menus A): `b` 键同路。
+    ToggleBookmark,
+    /// 行右键菜单复制 (SPEC-ui-context-menus A): 值已在右键时按唯一构造点备好
+    /// 随信 —— 臂只做写盘 + 回执 (与 Ctrl+C 链路同文案, 不重算不改语义)。
+    CopyToClipboard {
+        source: crate::view::CopySource,
+        text: String,
+    },
     /// 底栏「合并…」/ `Ctrl+M` (SPEC-v1x-merge-timeline D6): **门控点位 = 入口**
     /// (免费态弹升级对话框) → 开合并源管理弹层 (弹层族第七员)。
     OpenMergeMenu,
@@ -595,9 +712,9 @@ pub(crate) enum Msg {
     Notice(String, NoticeKind),
     /// 点掉 toast 浮层 (SPEC-notice-visibility 腿 A): 与到点消退同途清 notice。
     DismissNotice,
-    // ---- 主题下拉 ----
-    /// 通过下拉选择器选择主题 (索引)。
-    /// 展开/收起/键盘导航/点外关闭均由 `Dropdown` 自管，不再经应用消息。
+    // ---- 主题切换 ----
+    /// 通过主题分段控件选择主题 (索引)。
+    /// 点击/键盘导航/焦点反馈均由 `SegmentedControl` 自管，这里只收结果消息。
     SelectTheme(usize),
     /// 退出应用 (托盘菜单)。
     Quit,
@@ -660,7 +777,15 @@ impl LogApp {
             focus_target: None,
             path: PathBuf::new(),
             follow: false,
+            viewport: Arc::new(AtomicU32::new(1)),
             last_stat_poll: Instant::now(),
+            heartbeat_sec: 0,
+            tail_fail_streak: 0,
+            last_tick: None,
+            tick_count: 0,
+            slow_poll_log_at: None,
+            last_phase: phase::IDLE,
+            debug_stall_ms: Self::initial_debug_stall(),
             notice: None,
             notice_until: None,
             maximized: false,
@@ -720,6 +845,27 @@ impl LogApp {
         match cfg_path {
             Some(_) => Entitlement::Free,
             None => license::load(),
+        }
+    }
+
+    /// 验收用强制卡顿开关 (OQ4, `LOGLENS_DEBUG_STALL_MS` 毫秒)。
+    ///
+    /// **只在 debug 构建生效** (review 并账): 它是给验收演示用的自冻开关,
+    /// release 版没有任何理由保留 —— 环境里残留该变量会让每次启动真冻一下。
+    /// **测试构建恒 None** —— 否则开着该环境变量跑一次 `cargo test`,
+    /// 所有 tick 相关测试真的会睡几秒 (与 `initial_entitlement` 的 hermetic
+    /// 理由同源)。未设 / 非法值 / 0 一律 None ⇒ 零分支。
+    fn initial_debug_stall() -> Option<u64> {
+        #[cfg(all(not(test), debug_assertions))]
+        {
+            std::env::var("LOGLENS_DEBUG_STALL_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+        }
+        #[cfg(any(test, not(debug_assertions)))]
+        {
+            None
         }
     }
 
@@ -963,9 +1109,70 @@ impl LogApp {
         }
     }
 
-    /// 最大首行：保守取 count-1 (尾部可滚出少量空白，POC 不追求贴底钳制)。
+    /// 最大首行 = **视觉贴底** (SPEC-bottom-clamp D2): `count − 可见行数` (sat 0)。
+    /// 与滚动条几何底**同式同值** (两界合并, 含小数半行 —— 拖到条底 = 内容贴底
+    /// 无留白)。探针初值 1 行 ⇒ 首帧前与旧口径 (count−1) 等价。
     fn max_top(&self) -> f64 {
-        self.display_count().saturating_sub(1) as f64
+        (self.display_count() as f64 - self.viewport_rows()).max(0.0)
+    }
+
+    /// 视口可见行数 (毫行定点 ÷1000; paint 写入的探针值; ≥1 行)。SPEC-bottom-clamp D1。
+    fn viewport_rows(&self) -> f64 {
+        f64::from(self.viewport.load(Ordering::Relaxed).max(1000)) / 1000.0
+    }
+
+    /// 当前工作区的跟随态 (Merge 读 bundle, Single 读自身字段 —— SPEC-live-tail-follow
+    /// D4 路由)。旧实现读写直落 `self.follow`, 合并滚动从不脱钉、End 串单文件
+    /// flag 两缺口的根源就在此未路由。写侧 [`Self::set_follow`]。
+    fn cur_follow(&self) -> bool {
+        match self.merge_active() {
+            Some(m) => m.follow,
+            None => self.follow,
+        }
+    }
+
+    /// 写跟随态 (路由到当前工作区)。
+    fn set_follow(&mut self, v: bool) {
+        match self.merge_active_mut() {
+            Some(m) => m.follow = v,
+            None => self.follow = v,
+        }
+    }
+
+    /// 钉底: 落点与选中移到当前工作区的尾部 (合并 = 时间线尾, 单文件 = 末显示行;
+    /// 与 `merge_view::pin_tail` 同语义, 走路由访问器免双份真身)。
+    fn pin_bottom(&mut self) {
+        self.set_top(self.max_top());
+        self.set_selected(self.display_count().saturating_sub(1));
+    }
+
+    /// 「正在看尾部」的单点判定: 数值底 (`top >= max_top`) 或滚动条几何底
+    /// (`hint` = 拇指触底)。两界已在 SPEC-bottom-clamp D2 合并, hint 只剩
+    /// 毫行舍入的浮点防御 (`Msg::ScrollTo` 注释之由), 摘掉不改变生产行为。
+    /// **判定只住这里** —— 家族病史: 同一判定多处手抄必漂。
+    fn at_bottom_now(&self, hint: bool) -> bool {
+        hint || self.cur_top() >= self.max_top()
+    }
+
+    /// 落点同步跟随 (D2): 移动落点的路径收尾调它 —— follow = 「正在看尾部」。
+    /// 变化才写 + 刷状态栏 (写态与 refresh 成对收口, 家族⑤次序纪律)。
+    fn sync_follow(&mut self, hint: bool) {
+        let at_bottom = self.at_bottom_now(hint);
+        if at_bottom != self.cur_follow() {
+            self.set_follow(at_bottom);
+            self.refresh_status();
+        }
+    }
+
+    /// 意图类导航的无条件脱钉 (SPEC-live-tail-follow D2 修订②, review 并账):
+    /// 用户去看某个**具体目标** (点行/展开/Home/跳命中/跳书签/追踪) ——
+    /// follow =「正在看尾部」不再成立, 无条件落 false。不做落点谓词: ≤1 行
+    /// 显示集上谓词恒真会把手动脱钉重新点燃 (红队#3)。
+    fn unfollow_reading_intent(&mut self) {
+        if self.cur_follow() {
+            self.set_follow(false);
+            self.refresh_status();
+        }
     }
 
     /// 显示行 → (文件行，子行偏移)。偏移 0 = 文件行本身。
@@ -990,6 +1197,11 @@ impl LogApp {
             self.expanded.collapse(file_line);
             self.sub_rows.remove(&file_line);
             self.expand_rev += 1; // 显示行映射已变 → LogView 选区守卫
+            // SPEC-live-tail-follow D2 修订①/② (review 红队#5): 折叠后行集骤减
+            // → top 钳回真底 (旧: 不夹, 跟随态折叠出列表空白 + FOLLOW 还亮着)。
+            self.set_top(clamp_top(self.cur_top(), self.max_top()));
+            // 展开/折叠 = 看具体行 → 无条件脱钉 (下一拍追加不拽走读子行的人)。
+            self.unfollow_reading_intent();
             return;
         }
         let raw = self.file.line(file_line);
@@ -1003,26 +1215,18 @@ impl LogApp {
         self.expanded.expand(file_line, rows.len());
         self.sub_rows.insert(file_line, rows);
         self.expand_rev += 1;
+        // 展开 = 读子行 (看具体行) → 无条件脱钉 (D2 修订②)。
+        self.unfollow_reading_intent();
     }
 
-    /// F 键：跟随 toggle。开启时跳到当前底部 (从此跟随新行)。
+    /// F 键：跟随 toggle。开启时跳到当前工作区底部 (从此跟随新行) ——
+    /// 路由后合并/单文件同一支 (合并 = 钉时间线尾, T7 语义不变; 新行合流在
+    /// `merge_view::append_source` / `apply_appended` 内钉)。
     fn toggle_follow(&mut self) {
-        if self.workspace == Workspace::Merge {
-            // T7 (腿 F): 合并跟随接通 —— 钉时间线尾 (最新事件处); 新行合流时
-            // append_source 内钉 (pin_tail), 与单文件「跟随新行」同语义。
-            if let Some(m) = self.merge_active_mut() {
-                m.follow = !m.follow;
-                if m.follow {
-                    m.pin_tail();
-                }
-            }
-            self.refresh_status();
-            return;
-        }
-        self.follow = !self.follow;
-        if self.follow {
-            self.set_top(self.max_top());
-            self.set_selected(self.display_count().saturating_sub(1));
+        let on = !self.cur_follow();
+        self.set_follow(on);
+        if on {
+            self.pin_bottom();
         }
         self.refresh_status();
     }
@@ -1031,9 +1235,10 @@ impl LogApp {
 }
 
 /// top_row 钳制到 [0, max_top]。独立成函数供单测。
-fn clamp_top(top: f64, line_count: u64) -> f64 {
-    let max = line_count.saturating_sub(1) as f64;
-    top.clamp(0.0, max)
+/// SPEC-bottom-clamp D2: 上界改传**视觉底** (`Self::max_top()`, 两界合并后的
+/// 单一口径 —— 旧 `line_count` 参数与调用点全部退役)。
+fn clamp_top(top: f64, max_top: f64) -> f64 {
+    top.clamp(0.0, max_top)
 }
 
 /// 滚轮 delta → 要滚的显示行数 (**单一换算点**, T17)。
@@ -1308,29 +1513,37 @@ impl App for LogApp {
                 }
             }
             Msg::ScrollRows(d) => {
-                // 用户向上滚动 → 脱离跟随 (不打扰阅读)
-                if d < 0.0 && self.follow {
-                    self.follow = false;
-                    self.refresh_status();
+                let before = self.cur_top();
+                self.set_top(clamp_top(before + d, self.max_top()));
+                let moved = self.cur_top() != before;
+                // 方向键滚动时选中跟随首行，底栏读数即当前位置 —— **只在真滚动
+                // 时**改选中 (底位按 ↓ 不挪选中: pin 定的末行不该漂到首可见行,
+                // Ctrl+C 行拷贝/书签起点随之变 —— review 红队#3)。
+                if moved {
+                    self.set_selected(self.cur_top() as u64);
                 }
-                self.set_top(clamp_top(self.cur_top() + d, self.display_count()));
-                // 方向键滚动时选中跟随首行，底栏读数即当前位置
-                self.set_selected(self.cur_top() as u64);
+                // SPEC-live-tail-follow D2: 落点唯一决定跟随。**短文件防重燃**
+                // (review 红队#2): count ≤ 可见行时谓词恒真, 滚动一下 (画面不动)
+                // 会把手动脱钉重新点燃 —— 只在真滚动或显示集溢视口时同步。
+                if moved || self.max_top() > 0.0 {
+                    self.sync_follow(false);
+                }
             }
             Msg::ScrollTo { top, at_bottom } => {
-                // 往回 (上) 拖 = 想回头看 → 停止跟随 (与滚轮同规，别把用户拽回底部)。
-                // **拖到条底不算往回** —— 见枚举上的注释：跟随态的 `top_row` 比条能
-                // 表达的底还大，不排除这一格就会「在底部碰一下条 → FOLLOW 没了」。
-                if !at_bottom && top < self.cur_top() && self.follow {
-                    self.follow = false;
-                    self.refresh_status();
-                }
                 // **不动 `selected`**: 抓滚动条是「看」不是「选」(T17 不变量 ③)。
-                self.set_top(clamp_top(top, self.display_count()));
+                self.set_top(clamp_top(top, self.max_top()));
+                // SPEC-live-tail-follow D2: 落点唯一决定跟随 —— 往回拖脱钉/拖到条底
+                // 重钉 (或保持)。`at_bottom` = 拇指触底几何旗; 两界已合并
+                // (bottom-clamp D2), 此旗只剩毫行舍入的浮点防御 (见枚举注释)。
+                self.sync_follow(at_bottom);
             }
             Msg::Select(row) => {
                 if row < self.display_count() {
                     self.set_selected(row);
+                    // SPEC-live-tail-follow D2 修订① (review 红队#2): 点行 = 看
+                    // 具体行 (读意图) → 脱钉 —— 否则默认跟随下 250ms 内的追加
+                    // 会把选中拽到末行 (Ctrl+C 错行)。
+                    self.unfollow_reading_intent();
                 }
             }
             Msg::ToggleExpand(row) => {
@@ -1340,15 +1553,15 @@ impl App for LogApp {
             Msg::GotoStart => {
                 self.set_top(0.0);
                 self.set_selected(0);
+                // SPEC-live-tail-follow D2 修订②: 意图回顶类**无条件脱钉**
+                // (谓词在 ≤1 行显示集上恒真, 会把手动脱钉重新点燃 —— 红队#3)。
+                self.unfollow_reading_intent();
             }
             Msg::GotoEnd => {
-                self.set_top(self.max_top());
-                self.set_selected(self.display_count().saturating_sub(1));
-                // End 跳底自动恢复跟随
-                if !self.follow {
-                    self.follow = true;
-                    self.refresh_status();
-                }
+                self.pin_bottom();
+                // SPEC-live-tail-follow D2: 跳底即「看尾部」→ 重钉 (变化才刷;
+                // 路由 —— 合并开合并跟随, 不串单文件 flag)。
+                self.sync_follow(false);
             }
             // ---- v1 真 TextInput 栏 ----
             Msg::ApplyFilter(q) => self.apply_filter(q),
@@ -1421,6 +1634,32 @@ impl App for LogApp {
             Msg::ExportEntryClicked => self.export_entry_clicked(),
             Msg::ExportFormatChosen(pick) => self.begin_export(pick),
             Msg::CloseExportMenu => self.export_menu_open = false,
+            Msg::PickLogFile => {
+                // 「打开文件…」(N1): 对话框在臂内开 (家法: 测试不触真实桌面 ——
+                // 锁走 `OpenFile(PathBuf)` 直注); 出口与 Ctrl+O 键路同一收口。
+                if let Some(p) = rfd::FileDialog::new().set_title("选择日志文件").pick_file()
+                {
+                    self.update(Msg::OpenFile(p));
+                }
+            }
+            Msg::ToggleBookmark => self.toggle_bookmark(),
+            Msg::CopyToClipboard { source, text } => {
+                // 行右键菜单复制 (SPEC-ui-context-menus A): 值已在右键时按唯一
+                // 构造点 (`row_value`/`cell_value`) 备好随信 —— 本臂只做写盘 +
+                // 回执 (回执与 Ctrl+C 链路同一 `copy_receipt`)。
+                if text.is_empty() {
+                    self.set_notice("没有可复制的内容".into(), NoticeKind::Warn);
+                } else {
+                    let written = danqing::clipboard::SystemClipSource::new().is_ok_and(|mut c| {
+                        danqing::clipboard::copy_text_verified(&mut c, &text, 3).is_ok()
+                    });
+                    if written {
+                        self.set_notice(crate::view::copy_receipt(source), NoticeKind::Info);
+                    } else {
+                        self.set_notice("复制失败 (剪贴板不可写)".into(), NoticeKind::Warn);
+                    }
+                }
+            }
             Msg::OpenFile(path) => {
                 self.reload_file(path);
             }
@@ -1484,7 +1723,7 @@ impl App for LogApp {
                                     ),
                                     0,
                                 )
-                                .fill(view::LogView::new(), 1),
+                                .fill(view::LogView::with_viewport(self.viewport.clone()), 1),
                             1,
                         ),
                 )
@@ -1533,7 +1772,7 @@ impl App for LogApp {
             return;
         };
         // 设置卡打开 = 模态：Esc 关卡 (S3), 其余键一律吞掉 —— 卡底下的日志区
-        // 不该响应键盘 (2026-09-14 用户实机：卡内主题下拉未持焦时 ↑↓ 滚动了
+        // 不该响应键盘 (2026-09-14 用户实机：卡内控件未持焦时 ↑↓ 滚动了
         // 底层日志)。卡内控件经焦点路由自行消费、到不了这里; 能到这里的都是
         // 无人认领的键。(Ctrl+O/Ctrl+L 走 app_key_filter 前置，不在此门禁内。)
         if self.settings_open {
@@ -1689,9 +1928,9 @@ impl App for LogApp {
                 return Some(Msg::CloseUpgradePrompt);
             }
             if self.settings_open {
-                // 本函数在焦点分发前运行 (无论有无焦点)，所以卡内主题下拉展开
-                // 时按 Esc 也走这条路径：整卡通关，而非先收下拉。与「设置卡
-                // 优先」的次序一致; 组件自身的 Esc 折叠只在该路径之外可达。
+                // 本函数在焦点分发前运行 (无论有无焦点)，所以设置卡内任意
+                // 状态按 Esc 都整卡通关 (主题分段是常显内联控件, 无弹层/收
+                // 折叠中间态)。与「设置卡优先」的次序一致。
                 return Some(Msg::CloseSettings);
             }
             // Esc 次序：升级提示 > 设置卡 > **合并源管理** > 命名会话 > 字段查询 >
@@ -1741,8 +1980,8 @@ impl App for LogApp {
         //
         // **位置很要紧：必须在「ctrl + 字符」筛选之后**。框架在这一函数返回
         // `Some` 时**直接 return, 不再走焦点分发** (`handler.rs:436-441`), 而卡内
-        // 控件 (主题下拉 / 侧栏开关 / 关闭钮) 全靠焦点分发收键 —— 守卫若放在函数
-        // 入口，卡内键盘会**全死**: 下拉导航不动、开关切不了、Enter 关不掉卡。
+        // 控件 (主题分段 / 侧栏开关 / 关闭钮) 全靠焦点分发收键 —— 守卫若放在函数
+        // 入口，卡内键盘会**全死**: 分段导航不动、开关切不了、Enter 关不掉卡。
         // 本批第一版正是那么写的 (见测试里的反向对照), 被 review 抓出来。
         // (T7 扩展：升级提示同享此守卫 —— 它是第二个模态层。)
         if self.settings_open || self.upgrade_prompt.is_some() || self.popover_open() {
@@ -1795,7 +2034,23 @@ impl App for LogApp {
     }
 
     /// 心跳拾取异步作业结果 (OnDemand 可见态 ~60fps tick, 完成至显示 ≤16ms)。
-    fn tick(&mut self, _ctx: &AnimationCtx) {
+    fn tick(&mut self, ctx: &AnimationCtx) {
+        // SPEC-live-tail-liveness D2: 心跳秒表先行 (秒变才刷底栏, 廉价)。
+        self.heartbeat_tick(ctx.now, ctx.elapsed);
+        // SPEC-bottom-clamp D2 (review 红队#1 修): 跟随 = 「看尾部」 ⇒ 每帧把
+        // top 钉回视觉底, **涨缩都自愈** —— 缩窗使 max_top 变大时不重钉会把最新
+        // 行滚出视口, 静态文件永不恢复 (只钳扩窗方向是单向的)。非跟随只收敛
+        // 越界 (扩窗后 top > max)。路由访问器 ⇒ 单文件/合并双工作区一钳全覆盖。
+        let max = self.max_top();
+        if self.cur_follow() || self.cur_top() > max {
+            self.set_top(max);
+        }
+        // SPEC-bottom-clamp D3: 视口行数镜像进合并 bundle (merge 内部 pin_tail
+        // 直设 m.top_row, 拿不到 app 探针; 逐帧同步保持同值)。
+        let rows = self.viewport_rows();
+        if let Some(m) = self.merge.as_mut() {
+            m.viewport_rows = rows;
+        }
         self.expire_notice();
         self.pickup_open_job();
         self.pickup_levels_job();
@@ -1819,13 +2074,7 @@ impl App for LogApp {
             self.handle_export_result(r);
         }
         if let Some(out) = self.filter_job.poll() {
-            self.filter_pending = false;
-            self.filter_landed = self.filter_applied.clone();
-            self.filtered = Some(Arc::new(out.lines));
-            self.filter_elapsed = Some(out.elapsed);
-            self.set_top(0.0);
-            self.set_selected(0);
-            self.refresh_status();
+            self.land_filter_result(out);
         }
         if let Some(out) = self.search_job.poll() {
             let mut nav = SearchNav::new(Arc::new(out.hits), out.total);
@@ -1837,7 +2086,11 @@ impl App for LogApp {
             let first = nav.jump_first_from(from);
             self.search = Some(nav);
             if let Some(hit) = first {
-                self.jump_to_file_line(hit);
+                // D2 修订③ (review 红队#1): 合并期落单文件搜索跳转不踩合并视口
+                // (命中行按单文件显示行算, 跳进合并视图必是错行)。
+                if self.merge_active().is_none() {
+                    self.jump_to_file_line(hit);
+                }
             }
             self.refresh_status();
         }
@@ -1848,6 +2101,26 @@ impl App for LogApp {
                 self.refresh_status(); // loading 进度文本随 poll 前进
             }
             self.poll_growth();
+        }
+        // D4 帧内归因 (review 并账): tick 本体耗时用**当时**的阶段名落日志 ——
+        // 跨帧 gap 只能看到「上一帧收尾到今天开头」, 看不到 tick 内部; 早先版本
+        // 把两者混在跨帧 gap 里, 而 tick 收尾无条件回写 `post_tick`, 于是
+        // tail_* 六个标记在日志里永不出现、嫌疑恒被指到渲染面 (指错层)。
+        let body = ctx.now.elapsed();
+        if let Some(phase) = slow_tick_phase(body, self.last_phase) {
+            log::warn!("UI tick 本体耗时 {body:?} (阶段: {phase})");
+        }
+        // 参照点后移到收尾: 下一帧 gap 只覆盖「渲染 + 等待」面。
+        self.last_tick = Some(Instant::now());
+        self.last_phase = phase::POST_TICK;
+        // OQ4 验收闸: 定帧触发一次性强制卡顿 —— 预热期之后, 走的是通用断档
+        // 检测器同一条通道 (下一帧 gap 抓它并落 `debug_stall`), 测试构建恒 None。
+        if self.tick_count == DEBUG_STALL_AT_FRAME {
+            if let Some(ms) = self.debug_stall_ms.take() {
+                self.last_phase = phase::DEBUG_STALL;
+                log::warn!("调试强制卡顿 {ms}ms (LOGLENS_DEBUG_STALL_MS)");
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
     }
 
@@ -1923,8 +2196,9 @@ fn run(path: Option<&Path>) -> Result<()> {
         // (app 在上一行已从配置读出主题，只是当时没人问它)。
         clear_color: window_clear_color(app.theme),
         logo_name: "log".into(),
-        maximized: true, // 日志查看器主战场是全屏阅读：初始最大化
-        hotkeys: vec![], // 显式置空：不继承番茄钟默认热键 (danqing WindowConfig 注释)
+        maximized: true,   // 日志查看器主战场是全屏阅读：初始最大化
+        hotkeys: vec![],   // 显式置空：不继承番茄钟默认热键 (danqing WindowConfig 注释)
+        edge_resize: true, // SPEC-window-resize D5: 无边框窗口边缘拖拽 (本批唯一显式开的产品)
         ..Default::default()
     };
     run_app(config, &mut app).context("事件循环异常退出")

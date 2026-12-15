@@ -1,45 +1,59 @@
 @echo off
+rem @author ShiSiShu
+rem @date 2026/12/08
+rem
+rem Danqing LogLens competitive benchmark.
+rem
+rem Usage: double-click, or call from any directory (cd's to this folder first).
+rem
+rem ENCODING: THIS FILE MUST STAY PURE ASCII. cmd.exe parses .bat lines with the system
+rem code page (936 here); UTF-8 Chinese in a .bat corrupts line parsing - rem lines get
+rem executed as commands (2026-12-08, see tools\run-log-dev.bat).
+
+setlocal
+cd /d "%~dp0"
+
 echo ========================================
-echo 丹青日志 LogLens 竞品对比测试
+echo Danqing LogLens competitive benchmark
 echo ========================================
 
 echo.
-echo [1/5] 构建 Release 版本...
+echo [1/5] building release...
 cargo build --release --bin logbench
 if errorlevel 1 (
-    echo 构建失败！
+    echo build failed!
     pause
     exit /b 1
 )
 
 echo.
-echo [2/5] 测试1GB 明文日志（冷启动）...
+echo [2/5] 1GB plain-text log (cold start)...
 echo ----------------------------------------
 cargo run --release --bin logbench -- test-data/test-1g.log
 
 echo.
-echo [3/5] 测试1GB 明文日志（热启动）...
+echo [3/5] 1GB plain-text log (warm start)...
 echo ----------------------------------------
 cargo run --release --bin logbench -- test-data/test-1g.log
 
 echo.
-echo [4/5] 测试1GB JSONL（冷启动）...
+echo [4/5] 1GB JSONL (cold start)...
 echo ----------------------------------------
 cargo run --release --bin logbench -- test-data/test-1g.jsonl
 
 echo.
-echo [5/5] 测试1GB JSONL（热启动 + 字段过滤）...
+echo [5/5] 1GB JSONL (warm start + field filter)...
 echo ----------------------------------------
 cargo run --release --bin logbench -- test-data/test-1g.jsonl --filter "level=ERROR status=500"
 
 echo.
 echo ========================================
-echo 测试完成
+echo done
 echo ========================================
 echo.
-echo 结果说明：
-echo - 冷启动：首次打开，受磁盘 I/O 影响
-echo - 热启动：文件已在缓存，性能稳定
-echo - 字段过滤：JSONL 独家功能
+echo Notes:
+echo - cold start: first open, dominated by disk I/O
+echo - warm start: file already in cache, stable numbers
+echo - field filter: JSONL-only feature
 echo.
 pause

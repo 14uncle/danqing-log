@@ -4,6 +4,70 @@
 
 ## 状态
 
+- 2026-12-15 (**v1.5.1 已发布**): GitHub Release `v1.5.1` —— 便携 zip
+  `danqing-log-v1.5.1-win-x64.zip` (5,167,217 B, sha256 `a45e3826…`) + `.sha256`;
+  dev→master 合并 + tag `v1.5.1`。内容 = v1.5.0 后 44 笔: live-tail 默认跟随/贴底钳制/
+  心跳受阻 + 无边框窗口边缘拖拽 + UI 丰富化 V1 (图标/右键菜单/五落点空态/主题分段/
+  浮层阴影/交互反馈) + UTF-16 零星 NUL 误判修复。三件套: **611 绿** (186+411+11+3),
+  clippy 0, fmt 过。release notes 真身 `docs/release-notes-v1.5.1.md`。
+  **仅便携 zip** (MSIX/商店未打)。
+- 2026-12-14 (**live-tail 两批闭环, 人工验收通过**): 论坛反馈批 `live-tail-follow`
+  (默认跟随/落点状态机/合并同语义) + 触发后续 `bottom-clamp` (贴底钳制: 视觉底
+  = count−可见行, 毫行定点探针, 两界合并) —— spec→plan→build→review(双路
+  REQUEST CHANGES→全修)→**用户实机验收通过**; 测试 521→**548** 绿, clippy 0,
+  **零 commit 待收**。验收手册 `docs/acceptance-runbook.md` (素材
+  `release-archives/log/demo/`, 工具 `tools/logfeed.py`)。跨仓: `danqing-clipboard`
+  lock 复钉 `e96d9f7` (634 绿) 一并待收; 本仓 `Cargo.lock` 的 repin 属并行会话。
+  **`window-resize` 五阶段 + 验收全闭** (danqing `edge_resize` 边缘拖拽: 纯函数
+  命中 + drag_resize_window + 缩放光标; 默认关, loglens 显式开; 双路 review 并账
+  修 F1 滚动条让位 + `EDGE_RESIZE_BAND` 导出; danqing 1006 lib) —— **danqing
+  提交推送 + 产品复钉待 repin 会话收口** (工作树 patch 常开).
+  **`live-tail-liveness` build 全闭** (地图最后一棒): 跟随态底栏心跳秒表
+  `· FOLLOW 00:12:34` (累计运行时长, 秒变才刷; 秒表停 = 卡死, 行数不动 + 秒表走
+  = 真没输出) + 连续 8 轮读不到文件 ⇒ `· 追新受阻` + tick 断档 >1s 记
+  「UI 主线程卡顿 + 阶段名」+ `perf tail_poll` + logfeed `--burst`/`--giant-line`
+  压测 + `LOGLENS_DEBUG_STALL_MS` 验收闸 (测试构建恒惰性) —— build 后双路
+  review 均 REQUEST CHANGES → **并账全修** (两层归因 / 心跳错误态闸 / 断档上界
+  30s+预热 / 哨兵串锁节流 / 异步失败计入受阻 / logfeed 分块流式) ——
+  code-simplify 三刀行为零变化 + 不动清单落 spec —— **五阶段 + 验收全闭**
+  (2026-12-14 用户实机「验收通过」F 组七条); **563 绿** (+9 锁, clippy 0),
+  零 commit。**D5 卡死根因未复现** → 按地图 Q3 记欠账落 ROADMAP §四 (复活扳机 =
+  日志阶段名); 地图三模块至此全闭。
+  跨仓收口闸已开: repin 会话两笔复钉已进历史 (但 danqing 又被并行会话前推
+  `bfb3e10`, 复钉会连带拽进 —— 收口时按新 HEAD 重测一轮)。
+- 2026-11-17 (**首个陌生人实付单已判前提③ YES；用户裁转维护**)：11-16 中国陌生买家经 Paddle + WeChat Pay 完成 **$19 Personal 早鸟**付款，KEY 已履约交付，订单标识不进公开文档；详见 `tasks/calibration-30d.md`。当日曾确认 30 天付费复制窗口，随后用户明确提前终止并转维护——两轮可追踪分发未执行、首单获客来源未还原，**不记复制验证成功或失败**。维护/缺陷任务可接，不主动恢复原分发窗口；终止记见 `docs/intent/loglens-first-sale-30d-2026-11-17.md`。
+- 2026-10-30 (**商店侧双上架 + entitlement 全链验收通过 = 前提③通路打通**, commit `38167b9` 已推):
+  - **商店包 v1.5.0.0 认证通过已上架**（提交 4，提交当日过）+ **add-on `danqing-log-full`
+  $29.99 已上架**（耐用品；企业版 $59 不进商店，仍走 Paddle）→ 线上商店版自此有付费入口
+  - **阶段 4 四步全过**，三方互证：重启后新进程日志
+    `store add-on license: active=true expires=Some(253402214400)`（≈ 公元 9999 = durable
+    → `map_store_snapshot` 判 Paid）/ 许可页「付费层 · 商店内购」/ 反馈行清空（= 来自读取
+    通路，非会话内乐观置位）。**商店自购 ¥214**（= $29.99 中国区当地价）剔除记账
+  - **验测前置坑**（写下来免得下次再踩）：`initial_entitlement()` **没有 `is_packaged()` 门**，
+    商店版照读便携版 `%APPDATA%\danqing-log\license.key` → 不挪开则商店通路一步走不到，
+    且购买入口被短路成「你已是付费层」；`adopt_store_entitlement` 只在 Free 时覆盖
+    = Paddle key 优先级更高。另：**商店版日志经 MSIX 虚拟化落包私有区**
+    `%LOCALAPPDATA%\Packages\14uncle.LogLens_3y3rwcp1ep416\LocalCache\Local\danqing-log\logs\`，
+    日志首行自报的路径是虚拟化前的样子，按它找不到别以为没日志
+  - **读数副产品**：首次点购买失败（`付费层 add-on 不在目录中`），第二次才弹框 ——
+    目录查询会瞬时失败，UI 的「购买未完成 · 可稍后重试」措辞成立
+  - **校准钟双侧回填完毕**（GitHub 10-28 / 商店 10-30，均逾期登记流程事故）；商店 39 天 =
+    43 浏览 / 8 安装 / 18.6% 转化；市场分布 China 6 / Denmark 1 / US 1（**首个非中文区
+    安装实证**，用户口述「没开过代理」→ 非自测、非 VPN 误计）
+  - **余**：① 分发推送卡两张图（合并时间线 + 字段分析，交互构图只能用户拍）→ 六渠道
+    `docs/distribution-wave1-copy.md` 已清掉过期插句随时可投 ② **EN-US listing 稿备好**
+    `docs/ms-store-listing-en.md`（listing-only 提交，不重传包；截图语言不一致是唯一风险，
+    取「照常提交 + 明写简体中文界面」）③ WinGet/Scoop 等点头 ④ **11-27 判读**
+    （首单外检 + 定价复核 + 早鸟到期 + i18n 失效标志）⑤ 跨渠道授权不对称待裁
+    （商店 add-on 不进便携版）；发布前闸 E2/E3 豁免仍待裁
+- 2026-10-28 (**v1.5.0 已发布 = 付费层开业**): 发布链全走通 —— 便携 zip 4,988,608B
+  (<5MB 红线内) / MSIX v1.5.0.0 已签已侧载 / 三方同哈希 `fc48fedd`; 用户实机三道过
+  (购买入口显隐 / key 激活 / 付费门控); master `b17a2e4` + tag `v1.5.0` +
+  GitHub Release 已发 (双资产); README 购买节 + 落地页按钮公开挂链 (pages `698f3f4`,
+  线上实测 2 链在页) = **开业钟起算, 早鸟 11-27 或 50 单先到**。
+  ~~余: 早鸟 expiry 设 2026-11-27 / MS Store v1.5 提交 + add-on 创建提交 /
+  阶段 4 自购验证 + 分发推送 + v1.5.0 校准钟立案~~ —— **全部结清, 见上条 2026-10-30**
+  (E2/E3 豁免仍待裁)。
 - 2026-10-08 (**空窗裁决 + 发布阶段 0 备料**, commit `5e6f22a` 未 push): 用户问「收费版收尾阶段可以开下个
   产品吗」→ 农场根 interview-me 收敛 (动机=空窗带宽利用, 非新现象敲门) → **两道闸不放行**
   (组合纪律: 付费版未发布; round8 c+ 复活条件未响) → 空窗派活三件, 意图
@@ -1097,6 +1161,8 @@
 - 意图 (UI 视觉重构的约束与裁决): `docs/intent/ui-redesign.md`
 - **功能对齐 / 缺口 / 创新分类总表 (写任何对外文案前必读)**: `docs/FEATURE-MATRIX.md`
   (2026-09-28 落盘; 另含「禁止声称清单」入口与两条新识别缺口)
+- **人工验收手册 (素材/工具/分步步骤)**: `docs/acceptance-runbook.md` (2026-12-14;
+  live-tail + 贴底钳制两批验收; 喂料工具 `tools/logfeed.py`, 素材 `release-archives/log/demo/`)
 - 框架规则: `../danqing/CLAUDE.md`
 - 农场跨仓约定: `../CLAUDE.md`
 
